@@ -267,6 +267,9 @@ def main():
     parser.add_argument("--lora_alpha", type=float, default=None,
                         help="LoRA alpha (default: 2 * rank)")
     parser.add_argument("--lora_dropout", type=float, default=0.0)
+    parser.add_argument("--mask_invalid_states", action="store_true",
+                        help="leave state channels flagged invalid by the dataset "
+                             "(interpolated hand frames) out of the state loss")
     parser.add_argument("--projection_lr_mult", type=float, default=1.0,
                         help="learning-rate multiplier for the state/action "
                              "projections. They are re-initialised whenever the "
@@ -437,6 +440,9 @@ def main():
                     memory=data.get("memory", None),
                     objects=data.get("objects", None),
                     object_valid=data.get("object_valid", None),
+                    state_valid=(data.get("state_valid", None)
+                                 if args.mask_invalid_states else None),
+                    skel_input=data.get("skel", None),
                 )
             total_loss = total_loss / cfg.training.gradient_accumulation_steps
             loss_accum += total_loss.detach()

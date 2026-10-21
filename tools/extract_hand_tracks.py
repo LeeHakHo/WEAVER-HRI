@@ -58,14 +58,13 @@ N_POINTS = len(HAND_POINT_JOINTS)
 # metres-off positions a bad monocular scale estimate produces.
 WORKSPACE = ((-0.25, 0.75), (-0.25, 0.95), (-0.08, 0.55))
 
-# A fingertip reading further than this from the wrist's is the table or the
-# grasped object showing through, not the fingertip.  Under this top-down camera
-# a hand spans only a few centimetres in depth, and MANO — which measures the
-# thumb-index distance without the depth camera — says the true opening never
-# exceeds ~16 cm.  At 20 cm the depth-derived opening reached 26 cm; at 6 cm it
-# tops out at 17 cm and the disagreement with MANO halves at the tail
-# (p95 4.0 -> 1.9 cm), for 14% of fingertip reads falling back to the wrist's.
-MAX_POINT_DEPTH_SPREAD = 0.06
+# Max fingertip-to-wrist depth difference (m) before falling back to the wrist's; None = off.
+MAX_POINT_DEPTH_SPREAD: float | None = None
+
+# A fingertip more than this (m) below the table plane is rejected.
+TABLE_TOLERANCE = 0.01
+TABLE_FRAMES = 12         # depth frames used for the plane fit
+TABLE_GRID = 8            # depth-pixel sampling stride
 
 
 def _gap_lengths(valid: np.ndarray) -> np.ndarray:
@@ -146,16 +145,77 @@ def sample_patch(img: np.ndarray, u: float, v: float) -> float:
     return float(np.median(nz)) if nz.size else 0.0
 
 
+def fit_table_plane(repo: str, cam: CameraCalib, frame_indices: np.ndarray,
+                    region: tuple[float, float, float, float],
+                    cache: Path | None = None) -> np.ndarray:
+    """Fit the table as z = a x + b y + c (base frame) within ``region`` (x0, x1, y0, y1).
+
+    Uses per-pixel medians over TABLE_FRAMES depth frames, then RANSAC + inlier refits.
+    """
+    if cache is not None and cache.exists():
+        c = np.load(cache)
+        if np.allclose(c["region"], region, atol=1e-3):
+            print(f"  reusing table plane from {cache.name}")
+            return c["plane"]
+    cx, cy = cam.K_depth[0, 2], cam.K_depth[1, 2]
+    vs, us = np.mgrid[TABLE_GRID:int(round(2 * cy)) - TABLE_GRID:TABLE_GRID,
+                      TABLE_GRID:int(round(2 * cx)) - TABLE_GRID:TABLE_GRID]
+    vs, us = vs.ravel(), us.ravel()
+
+    def probe(_: int, img: np.ndarray) -> np.ndarray:
+        h, w = img.shape[:2]
+        ok = (vs < h) & (us < w)
+        out = np.zeros(len(vs))
+        out[ok] = img[vs[ok], us[ok]]
+        return out
+
+    pick = frame_indices[np.linspace(0, len(frame_indices) - 1, TABLE_FRAMES).astype(int)]
+    raw = read_depth_at(repo, pick, probe, cam.depth_key, len(vs)).astype(np.float64)
+    raw[raw == 0] = np.nan
+    with np.errstate(all="ignore"):
+        med = np.nanmedian(raw, axis=0)
+    p = cam.depth_px_to_base(np.stack([us, vs], -1).astype(np.float64), med * cam.depth_scale)
+    x0, x1, y0, y1 = region
+    keep = (np.isfinite(med) & (p[:, 0] > x0) & (p[:, 0] < x1)
+            & (p[:, 1] > y0) & (p[:, 1] < y1))
+    p = p[keep]
+    A = np.c_[p[:, 0], p[:, 1], np.ones(len(p))]
+    # RANSAC for the initial inliers.
+    rng = np.random.default_rng(0)
+    inl = np.zeros(len(p), bool)
+    for _ in range(500):
+        idx = rng.choice(len(p), 3, replace=False)
+        try:
+            pl = np.linalg.solve(A[idx], p[idx, 2])
+        except np.linalg.LinAlgError:
+            continue
+        cand = np.abs(p[:, 2] - A @ pl) < 0.01
+        if cand.sum() > inl.sum():
+            inl = cand
+    for _ in range(3):
+        plane, *_ = np.linalg.lstsq(A[inl], p[inl, 2], rcond=None)
+        res = p[:, 2] - A @ plane
+        inl = np.abs(res) < 0.015
+    print(f"  table plane: z {plane[0] * (x0 + x1) / 2 + plane[1] * (y0 + y1) / 2 + plane[2]:.3f} m "
+          f"at the region centre, slope x {plane[0] * 100:+.1f} y {plane[1] * 100:+.1f} cm/m, "
+          f"{inl.mean():.0%} of {len(p)} samples within 1.5 cm, residual sd {res[inl].std() * 100:.2f} cm")
+    if cache is not None:
+        np.savez(cache, plane=plane, region=np.asarray(region))
+    return plane
+
+
 def refine_with_depth(repo: str, cam: CameraCalib, uv: np.ndarray, z_seed: np.ndarray,
                       frame_indices: np.ndarray, valid: np.ndarray,
-                      cache: Path | None = None, max_spread: float = MAX_POINT_DEPTH_SPREAD,
+                      cache: Path | None = None, max_spread: float | None = MAX_POINT_DEPTH_SPREAD,
                       iters: int = 3, anchor_spread: bool = True,
-                      labels: list[str] | None = None) -> tuple[np.ndarray, np.ndarray]:
+                      labels: list[str] | None = None,
+                      table: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Measure each point's depth with the depth camera.
 
     ``uv`` is (T, P, 2) colour pixels and ``z_seed`` (T,) the monocular estimate
     that starts every point's lookup.  Returns (T, P) colour-frame depths and a
-    (T, P) mask of which ones the sensor actually provided.
+    (T, P) mask of which ones the sensor actually provided. With ``table``,
+    points below the table plane are also rejected.
     """
     T, P = uv.shape[:2]
     z = np.repeat(z_seed[:, None], P, axis=1)
@@ -211,17 +271,26 @@ def refine_with_depth(repo: str, cam: CameraCalib, uv: np.ndarray, z_seed: np.nd
     # which is true of a hand and false of probes spread over several separate
     # objects -- there, point 0 is not an anchor for anything else, so callers
     # tracking more than one object pass anchor_spread=False.
-    stray = np.zeros_like(used)
+    stray = below = np.zeros_like(used)
     if anchor_spread:
         wrist_z = z[:, 0]
-        stray = used & (np.abs(z - wrist_z[:, None]) > max_spread)
-        stray[:, 0] = False
-        if stray.any():
-            z = np.where(stray, wrist_z[:, None], z)
-            used &= ~stray
+        if max_spread is not None:
+            stray = used & (np.abs(z - wrist_z[:, None]) > max_spread)
+        if table is not None:
+            pb = cam.cam_to_base(cam.unproject(uv, z))
+            floor = pb[..., 0] * table[0] + pb[..., 1] * table[1] + table[2]
+            below = used & (pb[..., 2] < floor - TABLE_TOLERANCE)
+        stray, below = stray.copy(), below.copy()
+        stray[:, 0] = below[:, 0] = False
+        reject = stray | below
+        if reject.any():
+            z = np.where(reject, wrist_z[:, None], z)
+            used &= ~reject
     names = labels if labels is not None else POINT_ROLES
     for p, role in enumerate(names):
-        extra = f", {stray[:, p].sum()} fell back to the anchor" if stray[:, p].any() else ""
+        extra = (f", fell back to the anchor: {stray[:, p].sum()} too far from it, "
+                 f"{(below[:, p] & ~stray[:, p]).sum()} below the table"
+                 if (stray[:, p] | below[:, p]).any() else "")
         print(f"  {role:10s}: depth measured in "
               f"{used[valid, p].mean():5.1%} of valid frames{extra}")
     return z, used
@@ -238,7 +307,7 @@ def main() -> None:
     ap.add_argument("--smooth-window", type=int, default=9)
     ap.add_argument("--max-depth-spread", type=float, default=MAX_POINT_DEPTH_SPREAD,
                     help="metres; a fingertip depth further than this from the "
-                         "wrist's falls back to it")
+                         "wrist's falls back to it (default: no limit)")
     ap.add_argument("--max-hand-jump", type=float, default=0.05,
                     help="metres; a minority-handedness frame whose points sit further "
                          "than this from the tracked path is treated as the other hand")
@@ -270,9 +339,14 @@ def main() -> None:
             print("  calibration has no depth block; skipping --use-depth")
         else:
             cache = args.wilor.with_name(args.wilor.stem + "_depth3.npz")
+            # Table-fit region: hand's p2-p98 x/y extent from seed depth, plus 5 cm.
+            seed = cam.cam_to_base(cam.unproject(uv[valid, 0], z_seed[valid]))
+            lo, hi = np.percentile(seed[:, :2], 2, axis=0) - 0.05, np.percentile(seed[:, :2], 98, axis=0) + 0.05
+            table = fit_table_plane(args.repo, cam, frame_index, (lo[0], hi[0], lo[1], hi[1]),
+                                    cache=args.wilor.with_name(args.wilor.stem + "_table.npz"))
             z, used_depth = refine_with_depth(args.repo, cam, uv, z_seed, frame_index,
                                               valid, cache=cache,
-                                              max_spread=args.max_depth_spread)
+                                              max_spread=args.max_depth_spread, table=table)
 
     # --- lift to the base frame ---------------------------------------------
     points = cam.cam_to_base(cam.unproject(uv, z))             # (T, 3, 3)

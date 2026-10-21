@@ -32,6 +32,8 @@ DENSE_TRAIN_PREFIXES = (
     "wm.inp_prj.",
     "wm.mem_inp_prj.",
     "wm.out_prj.",
+    # object head (new, not matched by "wm.out_prj.")
+    "wm.out_prj_objects",
     "wm.fusion_proj.",
     "wm.ln_f.",
     "wm.mask_token",

@@ -36,8 +36,10 @@ import torch
 
 from .finetune_utils import load_finetuned
 from .generate_views import build_model, load_eval_config
+from .hri_layout import Layout
 from .interactive import (
-    AGENTS, CONTROLS, Normaliser, accumulate, apply_controls, load_seed_clip,
+    AGENTS, CONTROLS, Normaliser, accumulate, apply_controls, clamp_pose,
+    load_control_limits, load_seed_clip, pose_to_action,
 )
 from .wm.streaming import StreamingRollout
 
@@ -98,7 +100,10 @@ class Demo:
 
         self.roll = StreamingRollout(model, horizon=cfg.horizon)
         self.roll.seed(obs, seed_actions)
-        self.target = self.norm.denorm_state(self.roll.latest_states(1))[0, 0].cpu().numpy()
+        self.layout = Layout.load(cfg.dataset.path)
+        self.target = self.layout.pose_from_model(
+            self.norm.denorm_state(self.roll.latest_states(1))[0, 0].cpu().numpy())
+        self.limits = load_control_limits(cfg.dataset.path)
         self.lock = threading.Lock()
         self.held: set[str] = set()
         self.jpeg: bytes | None = None
@@ -155,9 +160,9 @@ class Demo:
             step[sl] = (tgt - pts).reshape(9)
         n = self.roll.bootstrap
         ramp = np.arange(1, n + 1)[:, None] * step[None, :]
-        chunk_cmd = self.target[None, :] + ramp
+        chunk_cmd = np.stack([clamp_pose(p, self.limits) for p in self.target[None, :] + ramp])
         self.target = chunk_cmd[-1].copy()
-        a = torch.tensor(chunk_cmd, dtype=torch.float32,
+        a = torch.tensor(pose_to_action(chunk_cmd, len(self.norm.a_mean), self.layout), dtype=torch.float32,
                          device=cur_device(self.model))
         return self.norm.norm_action(a).view(1, n, -1)
 
@@ -181,7 +186,8 @@ class Demo:
         while True:
             if self._reseed:
                 self.roll.seed(self.obs, self.seed_actions)
-                self.target = self.norm.denorm_state(self.roll.latest_states(1))[0, 0].cpu().numpy()
+                self.target = self.layout.pose_from_model(
+                    self.norm.denorm_state(self.roll.latest_states(1))[0, 0].cpu().numpy())
                 self._reseed = False
                 self.status = "re-seeded"
             t_gen = time.time()
@@ -192,10 +198,10 @@ class Demo:
             st = self.norm.denorm_state(self.roll.latest_states(1))[0, 0].cpu().numpy()
             lines = []
             for agent, sl in AGENTS.items():
-                p = st[sl].reshape(3, 3)
+                p = self.layout.pose_from_model(st)[sl].reshape(3, 3)
                 lines.append(f"{agent:5s} origin {p[0][0]:+.3f} {p[0][1]:+.3f} "
                              f"{p[0][2]:+.3f}   opening "
-                             f"{np.linalg.norm(p[1] - p[2]) * 100:5.1f} cm")
+                             f"{self.layout.opening(st, agent) * 100:5.1f} cm")
             self.hud = "\n".join(lines)
             self.status = (f"frame {self.roll.head}   camera {self.img_keys[self.cam]}"
                            f"   chunk {gen:.1f}s")

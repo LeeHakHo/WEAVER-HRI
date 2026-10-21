@@ -12,6 +12,8 @@ replaces did not work: human skin (82, 45, 29) passes a "red" test, so what it
 tracked as the bowl was the person's hand, split into two components, while the
 actual bowl -- grey, (53, 56, 58) -- was never detected at all.
 
+``--objects`` selects which objects to track (default: all).
+
 Depth comes from the sensor, sampled at several points inside the mask rather
 than at its centroid.  The bowl is hollow, so a centroid can fall in the
 opening and the depth camera then measures the table underneath.
@@ -56,7 +58,8 @@ def mask_points(mask: np.ndarray, k: int = N_SAMPLES) -> np.ndarray | None:
     return np.stack([xs[order][idx], ys[order][idx]], 1).astype(float)
 
 
-def detect(video_paths: list[Path], device: str) -> tuple[np.ndarray, np.ndarray]:
+def detect(video_paths: list[Path], names: list[str],
+           device: str) -> tuple[np.ndarray, np.ndarray]:
     """(T, n_objects * N_SAMPLES, 2) crop-frame points and (T, n_objects) seen."""
     import imageio.v3 as iio
     import torch
@@ -67,12 +70,12 @@ def detect(video_paths: list[Path], device: str) -> tuple[np.ndarray, np.ndarray
     model = Sam3Model.from_pretrained("facebook/sam3",
                                       dtype=torch.bfloat16).to(device).eval()
     frames = np.concatenate([iio.imread(p, plugin="pyav") for p in video_paths])
-    T, n = len(frames), len(PROMPTS)
+    T, n = len(frames), len(names)
     pts = np.full((T, n * N_SAMPLES, 2), np.nan)
     seen = np.zeros((T, n), bool)
     for t in range(T):
         pil = Image.fromarray(frames[t])
-        for pi, prompt in enumerate(PROMPTS.values()):
+        for pi, prompt in enumerate(PROMPTS[nm] for nm in names):
             inp = proc(images=pil, text=prompt, return_tensors="pt").to(device)
             with torch.no_grad():
                 out = model(**inp)
@@ -112,8 +115,13 @@ def main() -> None:
     ap.add_argument("--video-dir", type=Path, required=True)
     ap.add_argument("--episode-base", type=int, required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--objects", default=",".join(PROMPTS),
+                    help=f"comma-separated, from {sorted(PROMPTS)}")
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
+    names = args.objects.split(",")
+    if unknown := set(names) - set(PROMPTS):
+        raise SystemExit(f"--objects: unknown {sorted(unknown)}")
 
     vids = sorted((v for v in args.video_dir.glob("*.mp4")
                    if args.episode_base <= int(v.stem) < args.episode_base + 1000),
@@ -122,9 +130,8 @@ def main() -> None:
         raise SystemExit(f"no segment videos under {args.video_dir}")
     print(f"{args.repo}: {len(vids)} segments", flush=True)
 
-    pts, seen = detect(vids, args.device)
+    pts, seen = detect(vids, names, args.device)
     T = len(pts)
-    names = list(PROMPTS)
     for i, nm in enumerate(names):
         print(f"  {nm} detected in {seen[:, i].mean() * 100:.1f}% of {T} frames")
 
@@ -166,16 +173,15 @@ def main() -> None:
     grasp = ((robot["action_right_gripper"][f].reshape(-1) < 0.0097)
              & (robot["obs_right_gripper"][f].reshape(-1) > 0.018))
     d = np.linalg.norm(res["cube"] - tcp, axis=1) * 100
-    m = grasp & valid["cube"]
+    m = grasp & valid["cube"] if "cube" in res else np.zeros(T, bool)
     if m.any():
         print(f"  check: cube-to-jaw while the sensor says held -- "
               f"median {np.median(d[m]):.2f} cm, p90 {np.percentile(d[m], 90):.2f} "
               f"(jaw gap is 5.28 cm); not held {np.median(d[grasp == 0]):.2f} cm")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(args.out, cube=res["cube"], bowl=res["bowl"],
-             cube_valid=valid["cube"], bowl_valid=valid["bowl"],
-             frame_index=fi, grasp=grasp)
+    np.savez(args.out, names=np.array(names), frame_index=fi, grasp=grasp,
+             **res, **{f"{nm}_valid": v for nm, v in valid.items()})
     print(f"  wrote {args.out}", flush=True)
 
 

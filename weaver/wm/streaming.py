@@ -158,8 +158,10 @@ class StreamingRollout:
         gen = (self.model.generate_latent_rollouts_cached if self.use_cache
                else self.model.generate_latent_rollouts)
         xt = gen(x1_chunk, actions_chunk, memory_tokens=memory_tokens)
+        # full chunk (history + horizon), for stage-2 decoding
+        self.last_chunk = xt
 
-        new = {k: v[:, self.n_hist:self.n_hist + self.bootstrap] for k, v in xt.items()}
+        new ={k: v[:, self.n_hist:self.n_hist + self.bootstrap] for k, v in xt.items()}
         store = self._buf(range(self.head, self.head + self.bootstrap))
         for k in self.frame_buffer:
             self.frame_buffer[k][:, store] = new[k]

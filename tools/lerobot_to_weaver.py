@@ -50,6 +50,7 @@ from hri_common import (  # noqa: E402
     STATE_DIM, STATE_NAMES, TARGET_FPS, VIDEO_PATH_TMPL,
     read_robot_states, robot_points,
 )
+from idm import CM, hand_opening_anchors, map_opening  # noqa: E402
 
 CAM_H, CAM_W = 192, 320
 LATENT_SPATIAL_SIZE = 4      # saved at 60x256; WEAVER._reshape_features re-pools to the model's
@@ -139,7 +140,8 @@ def build_states(robot: dict, hand: dict,
     Both agents become the same three points in the base frame — origin,
     contact A, contact B — so the two 9-D blocks are structurally identical.
     The robot's three points are derived from the recorded EEF pose and gripper
-    value by ``robot_points``; the hand's come straight from the tracker.
+    value by ``robot_points``; the hand's come from the tracker, with opening
+    mapped onto the gripper's scale (``idm.map_opening``). Also returns the anchors (cm).
     """
     n_raw = len(robot["obs_right_ee_position"])
     f = np.clip(frame_index, 0, n_raw - 1)
@@ -150,12 +152,18 @@ def build_states(robot: dict, hand: dict,
 
     states = np.zeros((len(f), STATE_DIM), np.float64)
     states[:, 0:9] = rp.reshape(len(f), 9)
-    states[:, 9:18] = hand["points"].reshape(len(f), 9)
-    return states, hand["valid"].astype(bool)
+    anchors = hand_opening_anchors(hand["points"] * CM)
+    states[:, 9:18] = (map_opening(hand["points"] * CM, anchors) / CM).reshape(len(f), 9)
+    return states, hand["valid"].astype(bool), anchors
 
 
-def build_actions(robot: dict, states: np.ndarray,
-                  frame_index: np.ndarray) -> np.ndarray:
+def hand_point_valid(hand: dict) -> np.ndarray:
+    """(T, 3) per-point flag: hand tracked and point depth measured."""
+    return hand["valid"].astype(bool)[:, None] & hand["used_depth"].astype(bool)
+
+
+def build_actions(robot: dict, states: np.ndarray, frame_index: np.ndarray,
+                  hand_cmd: np.ndarray | None = None) -> np.ndarray:
     """The commanded pose of both agents' three points, (T, 18) in metres.
 
     Not a difference of observed states. A delta of observations says how far
@@ -168,8 +176,7 @@ def build_actions(robot: dict, states: np.ndarray,
     the same ``robot_points`` as the observation so the two are comparable. The
     gripper command is clipped at zero (see GRIPPER_CMD_FLOOR).
 
-    A human arm has no servo loop between intent and motion, so the hand's
-    command is simply where it is on the next frame.
+    The hand's command is ``hand_cmd`` (T, 3, 3) if given, else its next-frame position.
     """
     n_raw = len(robot["action_right_ee_position"])
     f = np.clip(frame_index, 0, n_raw - 1)
@@ -180,7 +187,10 @@ def build_actions(robot: dict, states: np.ndarray,
 
     actions = np.zeros((len(f), ACTION_DIM), np.float64)
     actions[:, 0:9] = rp.reshape(len(f), 9)
-    actions[:, 9:18] = np.concatenate([states[1:, 9:18], states[-1:, 9:18]], axis=0)
+    if hand_cmd is not None:
+        actions[:, 9:18] = hand_cmd.reshape(len(f), 9)
+    else:
+        actions[:, 9:18] = np.concatenate([states[1:, 9:18], states[-1:, 9:18]], axis=0)
     return actions
 
 
@@ -189,6 +199,9 @@ def main() -> None:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", required=True)
     ap.add_argument("--hand", type=Path, required=True, help="npz from extract_hand_tracks.py")
+    ap.add_argument("--hand-actions", type=Path, default=None,
+                    help="npz from tag_hand_actions.py; the hand's action becomes its "
+                         "IDM-estimated command instead of its next-frame position")
     ap.add_argument("--objects", type=Path, default=None,
                     help="npz from extract_object_tracks.py; adds the cube and "
                          "bowl positions as an auxiliary prediction target")
@@ -238,8 +251,20 @@ def main() -> None:
     print(f"  robot gripper over the episode: min {grip.min():.3f}  max {grip.max():.3f}  "
           f"mean {grip.mean():.3f}")
 
-    states, hand_valid = build_states(robot, hand, frame_index)
-    actions = build_actions(robot, states, frame_index)
+    states, hand_valid, anchors = build_states(robot, hand, frame_index)
+    print(f"  hand opening on the gripper's scale: "
+          f"{' / '.join(f'{x:.1f}' for x in anchors)} cm -> 0 / 4.9 / 8")
+    hand_cmd = None
+    if args.hand_actions is not None:
+        ha = np.load(args.hand_actions)
+        if not np.array_equal(ha["frame_index"], frame_index):
+            raise SystemExit(f"{args.hand_actions}: frame_index differs from {args.hand}")
+        if "anchors" not in ha or not np.allclose(ha["anchors"], anchors, atol=1e-3):
+            raise SystemExit(f"{args.hand_actions}: tagged on another opening scale; "
+                             f"re-run tag_hand_actions.py on {args.hand}")
+        hand_cmd = ha["cmd"].astype(np.float64)
+        print(f"  hand actions: IDM-estimated ({args.hand_actions})")
+    actions = build_actions(robot, states, frame_index, hand_cmd)
 
     # Object positions never enter the state or the action: the model predicts
     # them from a head of its own and never reads them back, so it has to
@@ -247,15 +272,17 @@ def main() -> None:
     objects = obj_valid = None
     if args.objects is not None:
         o = np.load(args.objects)
-        n = min(len(states), len(o["cube"]))
-        objects = np.concatenate([o["cube"][:n], o["bowl"][:n]], axis=1)
-        obj_valid = np.stack([o["cube_valid"][:n], o["bowl_valid"][:n]], axis=1)
+        # Older tracks without ``names`` hold cube and bowl.
+        names = [str(nm) for nm in o["names"]] if "names" in o else ["cube", "bowl"]
+        n = min(len(states), len(o[names[0]]))
+        objects = np.concatenate([o[nm][:n] for nm in names], axis=1)
+        obj_valid = np.stack([o[f"{nm}_valid"][:n] for nm in names], axis=1)
         if n < len(states):
             pad = len(states) - n
             objects = np.concatenate([objects, np.repeat(objects[-1:], pad, 0)])
-            obj_valid = np.concatenate([obj_valid, np.zeros((pad, 2), bool)])
-        print(f"  objects: cube valid {obj_valid[:, 0].mean():.1%}, "
-              f"bowl valid {obj_valid[:, 1].mean():.1%}")
+            obj_valid = np.concatenate([obj_valid, np.zeros((pad, len(names)), bool)])
+        print("  objects: " + ", ".join(f"{nm} valid {obj_valid[:, i].mean():.1%}"
+                                        for i, nm in enumerate(names)))
 
     out_root = args.out_root
     anno_dir = out_root / "annotation_rewards" / args.split
@@ -314,6 +341,7 @@ def main() -> None:
         print(f"  latents {latents.shape} {latents.dtype}")
 
     states, actions, hand_valid = states[:T], actions[:T], hand_valid[:T]
+    point_valid = hand_point_valid(hand)[:T]
 
     # --- segment and write ---------------------------------------------------
     for d in (anno_dir, vid_dir, lat_dir):
@@ -359,6 +387,7 @@ def main() -> None:
             "states": seg_states.astype(np.float32).tolist(),
             "actions": seg_actions.astype(np.float32).tolist(),
             "hand_valid": hand_valid[start:end].astype(int).tolist(),
+            "hand_point_valid": point_valid[start:end].astype(int).tolist(),
             **({"objects": objects[start:end].astype(np.float32).tolist(),
                 "object_valid": obj_valid[start:end].astype(int).tolist()}
                if objects is not None else {}),

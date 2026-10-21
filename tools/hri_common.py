@@ -134,6 +134,16 @@ def robot_points(ee_position: np.ndarray, ee_euler_xyz: np.ndarray,
     return np.stack([origin, pos + jaw * half, pos - jaw * half], axis=1)
 
 
+# Calibration offset (m, base frame) added to the left arm's FK points.
+LEFT_ARM_OFFSET = np.array([0.033, 0.0, 0.0])
+
+
+def left_arm_points(ee_position: np.ndarray, ee_euler_xyz: np.ndarray,
+                    gripper: np.ndarray) -> np.ndarray:
+    """``robot_points`` for the left arm, plus ``LEFT_ARM_OFFSET``."""
+    return robot_points(ee_position, ee_euler_xyz, gripper) + LEFT_ARM_OFFSET
+
+
 # --- geometry ----------------------------------------------------------------
 
 def quat_xyzw_to_matrix(q: np.ndarray) -> np.ndarray:

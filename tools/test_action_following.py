@@ -51,6 +51,16 @@ VARIANTS = {
     "robot close": ["2"],
 }
 
+# --axes: one key per translation axis of each agent.
+AXIS_VARIANTS = {
+    "still": [],
+    "robot +x": ["w"], "robot -x": ["s"], "robot +y": ["a"], "robot -y": ["d"],
+    "robot +z": ["q"], "robot -z": ["e"],
+    "still ": [],
+    "hand +x": ["ArrowUp"], "hand -x": ["ArrowDown"], "hand +y": ["ArrowLeft"],
+    "hand -y": ["ArrowRight"], "hand +z": ["PageUp"], "hand -z": ["PageDown"],
+}
+
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
@@ -60,6 +70,11 @@ def main() -> None:
     ap.add_argument("--traj-index", type=int, default=0)
     ap.add_argument("--chunks", type=int, default=5, help="8-frame chunks per variant")
     ap.add_argument("--val-steps", type=int, default=8)
+    ap.add_argument("--stagger", type=int, default=0,
+                    help="inference.pyramid_stagger_width; 0 is the fast lockstep "
+                         "the keyboard demo uses, 1 matches eval_local.sh")
+    ap.add_argument("--schedule", default=None,
+                    help="inference.pyramid_schedule (default: the checkpoint's)")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--out", type=Path, default=Path("data/viz/action_following.mp4"))
     ap.add_argument("--no-rest-offset", dest="rest_offset", action="store_false",
@@ -71,16 +86,26 @@ def main() -> None:
                          "for 48 frames asks for 38.4 cm, past the 99th "
                          "percentile of what the arm covers in that window "
                          "during training (29.5 cm); 0.4 lands near the median")
+    ap.add_argument("--axes", action="store_true",
+                    help="sweep +-x, +-y, +-z for the robot and the hand "
+                         "instead of the default eight variants")
+    ap.add_argument("--hold-chunks", type=int, default=None,
+                    help="hold the key for this many chunks, then release it "
+                         "for the rest (default: held throughout)")
     args = ap.parse_args()
+    variants = AXIS_VARIANTS if args.axes else VARIANTS
+    hold_chunks = args.chunks if args.hold_chunks is None else args.hold_chunks
 
     if args.step_scale != 1.0:
         import weaver.interactive as _inter
         for _n in ("STEP_POS", "STEP_OPEN", "STEP_TURN"):
             setattr(_inter, _n, getattr(_inter, _n) * args.step_scale)
 
-    cfg = load_eval_config(args.checkpoint, list(args.overrides) +
-                           [f"model.val_steps={args.val_steps}",
-                            "inference.pyramid_stagger_width=0"])
+    inference = [f"model.val_steps={args.val_steps}",
+                 f"inference.pyramid_stagger_width={args.stagger}"]
+    if args.schedule:
+        inference.append(f"inference.pyramid_schedule={args.schedule}")
+    cfg = load_eval_config(args.checkpoint, list(args.overrides) + inference)
     model, img_keys = build_model(cfg, args.device)
     load_finetuned(model, args.checkpoint, cfg, device=args.device)
     model.eval()
@@ -99,7 +124,7 @@ def main() -> None:
           f"for {args.chunks} chunks = {args.chunks * 8} frames\n")
 
     renders, moved = {}, {}
-    for name, keys in VARIANTS.items():
+    for name, keys in variants.items():
         roll = StreamingRollout(model, horizon=cfg.horizon)
         roll.seed(obs, seed_actions)
         start = norm.denorm_state(roll.latest_states(1))[0, 0].cpu().numpy()
@@ -112,8 +137,8 @@ def main() -> None:
         target = start.copy()
 
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-            for _ in range(args.chunks):
-                cmd = accumulate(keys)
+            for chunk_i in range(args.chunks):
+                cmd = accumulate(keys if chunk_i < hold_chunks else [])
                 # One command per frame, ramped across the chunk: a repeated
                 # vector would ask for a single step and then a hold, not the
                 # continuous motion a held key should mean.
@@ -144,7 +169,8 @@ def main() -> None:
           f"{'ratio':>7} {'across':>8} {'pixels vs still':>16}")
     print("-" * 80)
     still = renders["still"]
-    for name in VARIANTS:
+    labels = {}
+    for name in variants:
         start, end, commanded = moved[name]
         px = float((renders[name] - still).abs().mean() * 255)
         for i, (agent, sl) in enumerate(AGENTS.items()):
@@ -159,6 +185,8 @@ def main() -> None:
             else:
                 along = np.linalg.norm(mvec) * 100
                 across, ratio = 0.0, "     -"
+            if agent == name.split()[0] and c > 1e-6:
+                labels[name] = f"{name}: {along:.1f} of {c:.1f} cm"
             print(f"{name if i == 0 else '':<12} {agent:<6} {c:>9.1f}cm "
                   f"{along:>9.1f}cm {ratio:>7} {across:>7.1f}cm "
                   f"{px if i == 0 else '':>16}")
@@ -166,12 +194,18 @@ def main() -> None:
     T = min(len(v) for v in renders.values())
     import cv2
     tiles = []
-    for name in VARIANTS:
+    for name in variants:
         arr = (renders[name][:T].permute(0, 2, 3, 1).numpy() * 255).astype(np.uint8)
-        arr = np.stack([cv2.putText(f.copy(), name, (4, 14), cv2.FONT_HERSHEY_SIMPLEX,
-                                    0.45, (255, 255, 255), 1, cv2.LINE_AA) for f in arr])
-        tiles.append(arr)
-    rows = [np.concatenate(tiles[i:i + 4], axis=2) for i in range(0, len(tiles), 4)]
+        text = labels.get(name, name)
+        out = []
+        for f in arr:
+            f = f.copy()
+            cv2.putText(f, text, (4, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(f, text, (4, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
+            out.append(f)
+        tiles.append(np.stack(out))
+    cols = 7 if args.axes else 4
+    rows = [np.concatenate(tiles[i:i + cols], axis=2) for i in range(0, len(tiles), cols)]
     grid = np.concatenate(rows, axis=1)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     import imageio

@@ -56,11 +56,8 @@ def recorded(cfg, img_keys, traj_index, n_seed, n_steps):
         n_history=cfg.n_history, eval_mode=True, annotation_dir=cfg.dataset.annotation_dir,
     )
     ti = ds.valid_trajectories[traj_index % len(ds.valid_trajectories)]
+    # _states/_actions are in metres.
     acts, sts = ds._actions[ti], ds._states[ti]
-    nd = ds.norm_dict if ds.normalize else None
-    if nd:   # _states/_actions are stored normalised; bring them back to metres
-        sts = sts * nd["states"]["std"] + nd["states"]["mean"]
-        acts = acts * nd["actions"]["std"] + nd["actions"]["mean"]
     lo = max(0, n_seed - 1)
     a = acts[lo:lo + n_steps].clone()
     s = sts[n_seed:n_seed + n_steps].clone()

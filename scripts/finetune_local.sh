@@ -42,6 +42,8 @@ LR=${LR:-3e-5}
 # so the latent has to carry where they are. 0 disables the head.
 N_OBJECTS=${N_OBJECTS:-2}
 OBJECT_LOSS_SCALE=${OBJECT_LOSS_SCALE:-0.1}
+# 1: mask unmeasured hand points (annotation hand_point_valid) out of the state loss.
+MASK_INVALID_HAND=${MASK_INVALID_HAND:-1}
 N_WORKERS=${N_WORKERS:-4}
 # Diagnostics (val metrics + rollout clips) cost ~10 min each, so they run a few
 # times over the run rather than every couple of thousand steps.
@@ -79,6 +81,7 @@ exec "$PY" -u -m weaver.finetune \
   --finetune_suffix "$FINETUNE_SUFFIX" \
   --lora_rank "$LORA_RANK" \
   --projection_lr_mult "$PROJ_LR_MULT" \
+  $([ "$MASK_INVALID_HAND" = 1 ] && echo --mask_invalid_states) \
   scratch_dir="$WEAVER_DIR/runs/${EXP_NAME}" \
   exp_name="$EXP_NAME" \
   use_wandb=$USE_WANDB \

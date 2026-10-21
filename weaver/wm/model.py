@@ -256,10 +256,16 @@ class FlowWM(nn.Module):
         path_drop_prob: float = 0.05,    # Probability to drop entire sparse path
         # Memory configuration
         n_memory_frames: int = 0,
+        # state token gets its own noise level
+        state_lead: bool = False,
+        # add the frame's skeleton (state) to its action token
+        skel_cond: bool = False,
     ):
         super().__init__()
 
         self._img_keys = img_keys
+        self._state_lead = state_lead
+        self._skel_cond = skel_cond
         self._use_sprint = use_sprint
         self._path_drop_prob = path_drop_prob
         self._spatial_size = spatial_size
@@ -374,6 +380,20 @@ class FlowWM(nn.Module):
         # Apply weight initialization
         self.apply(self._init_weights)
 
+        # state-token noise-level embedding (zero-init)
+        if state_lead:
+            self.inp_prj['state_t'] = nn.Linear(n_embed, n_embed)
+            nn.init.zeros_(self.inp_prj['state_t'].weight)
+            nn.init.zeros_(self.inp_prj['state_t'].bias)
+
+        # skeleton projection and null embedding for when withheld (zero-init)
+        if skel_cond:
+            self.inp_prj['skel'] = nn.Linear(n_states, n_embed)
+            nn.init.zeros_(self.inp_prj['skel'].weight)
+            nn.init.zeros_(self.inp_prj['skel'].bias)
+            self.inp_prj['skel_null'] = nn.Embedding(1, n_embed)
+            nn.init.zeros_(self.inp_prj['skel_null'].weight)
+
     def _init_weights(self, module):
         if isinstance(module, nn.Linear):
             std = 0.02
@@ -388,6 +408,7 @@ class FlowWM(nn.Module):
     def encode_obs(
         self,
         obs: dict[str, torch.Tensor],
+        t_state: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Encode observations into embeddings.
@@ -409,6 +430,11 @@ class FlowWM(nn.Module):
 
         # State embedding
         st_embed = self.inp_prj['states'](obs['states'])  # (B, T, n_embed)
+        if self._state_lead and t_state is not None:
+            B, T = t_state.shape
+            ts_embed = self.timestep_encoder(rearrange(t_state, 'b t -> (b t)'))
+            ts_embed = rearrange(ts_embed, '(b t) d -> b t d', b=B, t=T)
+            st_embed = st_embed + self.inp_prj['state_t'](ts_embed)
         st_embed = rearrange(st_embed, 'b t d -> b t 1 d')  # (B, T, 1, n_embed)
 
         obs_embed = torch.cat([patch_embeds, st_embed], dim=2)
@@ -654,11 +680,27 @@ class FlowWM(nn.Module):
 
     # ==================== End SPRINT Helper Methods ====================
 
-    def _pack_tokens(self, obs, actions, t):
+    def embed_actions(self, actions, skel=None, skel_on=None):
+        """(B, T, n_embed) action tokens plus skeleton embedding if ``skel_cond``.
+
+        skel: (B, T, n_states) or None (withheld); skel_on: (B,) bool, None = all on.
+        """
+        act_embed = self.inp_prj['actions'](actions)
+        if not self._skel_cond:
+            return act_embed
+        null = self.inp_prj['skel_null'].weight[0].to(act_embed.dtype)
+        if skel is None:
+            return act_embed + null
+        sk_embed = self.inp_prj['skel'](skel)
+        if skel_on is not None:
+            sk_embed = torch.where(skel_on.view(-1, 1, 1), sk_embed, null)
+        return act_embed + sk_embed
+
+    def _pack_tokens(self, obs, actions, t, t_state=None, skel=None):
         """Pack obs/action/noise-level tensors into transformer tokens."""
-        obs_embed = self.encode_obs(obs)
+        obs_embed = self.encode_obs(obs, t_state)
         B, T, P, _ = obs[self._img_keys[0]].size()
-        act_embed = rearrange(self.inp_prj['actions'](actions), 'b t d -> b t 1 d')
+        act_embed = rearrange(self.embed_actions(actions, skel), 'b t d -> b t 1 d')
         t_embed = self.timestep_encoder(rearrange(t, 'b t -> (b t)'))
         t_embed = rearrange(t_embed, '(b t) d -> b t 1 d', b=B, t=T)
         x = torch.cat([obs_embed, act_embed, t_embed], dim=2)
@@ -711,14 +753,15 @@ class FlowWM(nn.Module):
         return x
 
     @torch.no_grad()
-    def forward_cached(self, obs, actions, t, memory, cache_k, cache_v, cache_meta, mode, n_history):
+    def forward_cached(self, obs, actions, t, memory, cache_k, cache_v, cache_meta, mode, n_history,
+                       t_state=None, skel=None):
         """Eval-only forward that reuses prefix temporal K/V across denoising steps."""
         if self.training:
             raise ValueError("KV-cache forward is eval-only")
 
         M = self._n_memory_frames if self._use_memory else 0
         if mode == 'write':
-            x, T, P = self._pack_tokens(obs, actions, t)
+            x, T, P = self._pack_tokens(obs, actions, t, t_state, skel)
             if self._use_memory:
                 x = torch.cat([memory, x], dim=1)
             T_full = T + M
@@ -735,7 +778,10 @@ class FlowWM(nn.Module):
         if mode == 'read':
             future_obs = {k: obs[k][:, n_history:] for k in self._img_keys}
             future_obs['states'] = obs['states'][:, n_history:]
-            x, T_future, P = self._pack_tokens(future_obs, actions[:, n_history:], t[:, n_history:])
+            x, T_future, P = self._pack_tokens(
+                future_obs, actions[:, n_history:], t[:, n_history:],
+                None if t_state is None else t_state[:, n_history:],
+                None if skel is None else skel[:, n_history:])
             prefix_T = cache_meta['prefix_T']
             if cache_meta['T_full'] != prefix_T + T_future:
                 raise ValueError(
@@ -758,6 +804,9 @@ class FlowWM(nn.Module):
         cond: Optional[torch.Tensor] = None,
         memory: Optional[torch.Tensor] = None,
         return_aux: bool = False,
+        t_state: Optional[torch.Tensor] = None,
+        skel: Optional[torch.Tensor] = None,
+        skel_on: Optional[torch.Tensor] = None,
     ) -> dict[str, torch.Tensor]:
         """
         Forward pass of FlowWM.
@@ -768,6 +817,9 @@ class FlowWM(nn.Module):
             actions: Action tensor (B, T, n_actions)
             t: Timestep tensor (B, T)
             cond: Optional conditioning (unused)
+            t_state: Optional (B, T) state-token noise level
+            skel: Optional (B, T, n_states) skeleton; None withholds it
+            skel_on: Optional (B,) bool, per-sample skeleton on/off
             memory: Optional pre-encoded memory embeddings (B, M*N_mem, n_embed),
                     already flattened along temporal and spatial dims.
 
@@ -775,10 +827,10 @@ class FlowWM(nn.Module):
             Dictionary with predicted image features and states.
         """
         # x = self.cross_attn_in(x, cond)
-        obs_embed = self.encode_obs(obs)
+        obs_embed = self.encode_obs(obs, t_state)
         B, T, P, _ = obs[self._img_keys[0]].size()  # P = patches per image from data
 
-        act_embed = self.inp_prj['actions'](actions)
+        act_embed = self.embed_actions(actions, skel, skel_on)
         act_embed = rearrange(act_embed, 'b t d -> b t 1 d')
 
         t_embed = self.timestep_encoder(rearrange(t, 'b t -> (b t)'))  # (B*T, D)
@@ -941,6 +993,20 @@ class WEAVER(nn.Module):
             _cfg_get(config, 'loss_scale', None), 'objects', 0.1)
         self._rm_loss_coeff = _cfg_get(config, 'rm_loss_coeff', 1.0)
         self._critic_loss_coeff = _cfg_get(config, 'critic_loss_coeff', 1.0)
+        # State-first denoising: state noise level >= frame's, denoised ahead.
+        self._state_lead = bool(_cfg_get(config, 'state_lead', False))
+        self._state_clean_prob = float(_cfg_get(config, 'state_clean_prob', 0.5))
+        self._state_lead_frac = float(_nested_cfg_get(inf_cfg, 'state_lead_frac', 0.5))
+        # Skeleton conditioning: drop per sample, jitter up to skel_noise_max.
+        self._skel_cond = bool(_cfg_get(config, 'skel_cond', False))
+        self._skel_drop_prob = float(_cfg_get(config, 'skel_drop_prob', 0.5))
+        self._skel_noise_max = float(_cfg_get(config, 'skel_noise_max', 0.3))
+        if self._skel_cond and self._state_lead:
+            raise ValueError("skel_cond and state_lead are alternatives; enable one")
+        # Predict future states only; future pixels stay pure noise, no loss.
+        self._states_only = bool(_cfg_get(config, 'states_only', False))
+        if self._states_only and (self._state_lead or self._skel_cond):
+            raise ValueError("states_only excludes state_lead and skel_cond")
 
         # assert self._flow_loss in ['x-pred', 'v-pred'], "flow_loss must be either 'x-pred' or 'v-pred'"
 
@@ -956,7 +1022,7 @@ class WEAVER(nn.Module):
         self._n_history = n_history
         self._n_horizon = n_horizon
         self._train_decoder = train_decoder
-        self._pyramid_schedule_cache = {}  # {(horizon, stagger_width): schedule tensor on device}
+        self._pyramid_schedule_cache = {}  # {(horizon, stagger_width, state_lead): (image schedule, state schedule or None)}
         self._history_noise_std = _cfg_get(config, 'history_noise_std', 0.0)
 
         # Core PerceiverIO
@@ -1002,6 +1068,8 @@ class WEAVER(nn.Module):
             path_drop_prob=_cfg_get(config, 'path_drop_prob', 0.0),
             # Memory configuration
             n_memory_frames=n_memory_frames,
+            state_lead=self._state_lead or self._states_only,
+            skel_cond=self._skel_cond,
         )
 
         self.rm = RewardModel(
@@ -1228,6 +1296,8 @@ class WEAVER(nn.Module):
         actions: torch.Tensor,
         memory: Optional[Dict[str, torch.Tensor]] = None,
         memory_tokens: Optional[torch.Tensor] = None,
+        skel: Optional[torch.Tensor] = None,
+        two_pass: bool = True,
     ):
         B, T, _ = actions.size()
 
@@ -1235,16 +1305,40 @@ class WEAVER(nn.Module):
         if self._use_memory and memory_tokens is None:
             memory_tokens = self.encode_memory_obs(memory)
 
+        if self._skel_cond and two_pass:
+            return self._two_pass(self.generate_latent_rollouts, x1, actions, memory_tokens)
+
         x0 = self.sample_noise(x1)
 
         if self._diff_forcing:
             return self._generate_latent_rollouts_autoregressive(
-                x1, x0, actions, memory_tokens,
+                x1, x0, actions, memory_tokens, skel,
             )
         else:
             return self._generate_latent_rollouts_lockstep(
                 x1, x0, actions, memory_tokens,
             )
+
+    def _two_pass(self, gen, x1, actions, memory_tokens):
+        """Pass 1 predicts the skeleton; pass 2 generates frames given it. Returns pass 1's states."""
+        stage1 = gen(x1, actions, memory_tokens=memory_tokens, skel=None, two_pass=False)
+        skel = stage1['states']
+        xt = gen(x1, actions, memory_tokens=memory_tokens, skel=skel, two_pass=False)
+        xt['states'] = skel
+        return xt
+
+    def _state_euler(self, xt_future, pred_future, t_future, dt_row, active):
+        """One Euler step of the future states on the state's own schedule."""
+        horizon = xt_future.shape[1]
+        mask = active.view(1, horizon, 1).to(xt_future.dtype)
+        dt = dt_row.view(1, horizon, 1)
+        if self._flow_loss.startswith('x-pred'):
+            v = (pred_future - xt_future) / (1 - t_future[:, :, None]).clamp(min=1e-2)
+        elif self._flow_loss.startswith('v-pred'):
+            v = pred_future
+        else:
+            raise NotImplementedError
+        return xt_future + mask * v * dt
 
     @torch.no_grad()
     def generate_latent_rollouts_cached(
@@ -1253,6 +1347,8 @@ class WEAVER(nn.Module):
         actions: torch.Tensor,
         memory: Optional[Dict[str, torch.Tensor]] = None,
         memory_tokens: Optional[torch.Tensor] = None,
+        skel: Optional[torch.Tensor] = None,
+        two_pass: bool = True,
     ):
         """KV-cache eval variant of generate_latent_rollouts.
 
@@ -1265,6 +1361,9 @@ class WEAVER(nn.Module):
 
         if self._use_memory and memory_tokens is None:
             memory_tokens = self.encode_memory_obs(memory)
+
+        if self._skel_cond and two_pass:
+            return self._two_pass(self.generate_latent_rollouts_cached, x1, actions, memory_tokens)
 
         B, T, _ = actions.size()
         n_hist = self._n_history
@@ -1291,6 +1390,8 @@ class WEAVER(nn.Module):
                 xt[key][:, n_hist:] = xt_future + active_mask * v * dt
 
         if not self._diff_forcing:
+            if self._state_lead or self._skel_cond or self._states_only:
+                raise NotImplementedError("state_lead / skel_cond / states_only need diff_forcing=True")
             dt = 1.0 / self._inference_steps
             t = torch.cat([
                 torch.ones((B, n_hist), device=self.device),
@@ -1308,10 +1409,8 @@ class WEAVER(nn.Module):
                 t[:, n_hist:] += dt
             return xt
 
-        cache_key = (horizon, self._pyramid_stagger_width)
-        if cache_key not in self._pyramid_schedule_cache:
-            self._pyramid_schedule_cache[cache_key] = self._build_pyramid_schedule(horizon).to(self.device)
-        schedule = self._pyramid_schedule_cache[cache_key]
+        schedule, state_schedule = self._get_pyramid_schedules(horizon)
+        t_hist = torch.ones((B, n_hist), device=self.device)
 
         wrote_cache = False
         for m in range(schedule.shape[0] - 1):
@@ -1319,20 +1418,34 @@ class WEAVER(nn.Module):
             t_next = schedule[m + 1]
             dt_row = t_next - t_row
             t_future = t_row.unsqueeze(0).expand(B, -1)
-            t = torch.cat([torch.ones((B, n_hist), device=self.device), t_future], dim=1).float()
+            t = torch.cat([t_hist, t_future], dim=1).float()
+            t_state = None
+            if state_schedule is not None:
+                ts_future = state_schedule[m].unsqueeze(0).expand(B, -1)
+                t_state = torch.cat([t_hist, ts_future], dim=1).float()
 
             mode = 'write' if not wrote_cache else 'read'
             x_pred = self.wm.forward_cached(
-                xt, actions, t, memory_tokens, cache_k, cache_v, cache_meta, mode, n_hist
+                xt, actions, t, memory_tokens, cache_k, cache_v, cache_meta, mode, n_hist,
+                t_state=t_state, skel=skel,
             )
             wrote_cache = True
 
             active = (t_row != t_next)
-            if not active.any():
+            if state_schedule is not None:
+                st_active = state_schedule[m] != state_schedule[m + 1]
+                if not (active.any() or st_active.any()):
+                    continue
+            elif not active.any():
                 continue
 
             for key in x_pred:
                 pred_future = x_pred[key][:, n_hist:] if mode == 'write' else x_pred[key]
+                if key == 'states' and state_schedule is not None:
+                    xt[key][:, n_hist:] = self._state_euler(
+                        xt[key][:, n_hist:], pred_future, ts_future,
+                        state_schedule[m + 1] - state_schedule[m], st_active)
+                    continue
                 if key in self._img_keys:
                     dt = dt_row.view(1, horizon, 1, 1)
                     mask = active.view(1, horizon, 1, 1).float()
@@ -1405,6 +1518,8 @@ class WEAVER(nn.Module):
     ):
         """Original lockstep inference: all future frames denoised together
         with the same timestep schedule. Used when diff_forcing=False."""
+        if self._state_lead or self._skel_cond or self._states_only:
+            raise NotImplementedError("state_lead / skel_cond / states_only need diff_forcing=True")
         B, T, _ = actions.size()
 
         xt = {}
@@ -1447,7 +1562,25 @@ class WEAVER(nn.Module):
 
         return xt
 
-    def _build_pyramid_schedule(self, horizon: int) -> torch.Tensor:
+    def _get_pyramid_schedules(self, horizon: int):
+        """Cached (image schedule, state schedule or None)."""
+        cache_key = (horizon, self._pyramid_stagger_width, self._state_lead, self._states_only)
+        if cache_key not in self._pyramid_schedule_cache:
+            img = self._build_pyramid_schedule(horizon).to(self.device)
+            st = None
+            if self._states_only:
+                # pixels stay at noise
+                img, st = torch.zeros_like(img), img
+            elif self._state_lead:
+                steps = max(1, round(self._inference_steps * self._state_lead_frac))
+                st = self._build_pyramid_schedule(horizon, steps=steps).to(self.device)
+                pad = img.shape[0] - st.shape[0]
+                st = torch.cat([st, torch.ones(pad, horizon, device=self.device)], dim=0)
+                st = torch.maximum(st, img)
+            self._pyramid_schedule_cache[cache_key] = (img, st)
+        return self._pyramid_schedule_cache[cache_key]
+
+    def _build_pyramid_schedule(self, horizon: int, steps: Optional[int] = None) -> torch.Tensor:
         """Build a pyramid scheduling matrix for flow-matching diffusion forcing.
 
         Returns a (height, horizon) tensor of t-values in [0, 1] where t=0 is
@@ -1473,7 +1606,7 @@ class WEAVER(nn.Module):
         - ``power``: power < 1 → more steps near clean; power > 1 → more near noisy
         - ``sigmoid``: concentrate steps around a configurable center point
         """
-        S = self._inference_steps
+        S = steps or self._inference_steps
         w = self._pyramid_stagger_width
         height = S + w * (horizon - 1) + 1
         schedule = self._pyramid_schedule_type
@@ -1512,6 +1645,7 @@ class WEAVER(nn.Module):
         x0: Dict[str, torch.Tensor],
         actions: torch.Tensor,
         memory_tokens: Optional[torch.Tensor] = None,
+        skel: Optional[torch.Tensor] = None,
     ):
         """Diffusion forcing inference with pyramid scheduling.
 
@@ -1540,12 +1674,8 @@ class WEAVER(nn.Module):
             ], dim=1)
 
         # Build (or retrieve cached) pyramid schedule
-        cache_key = (horizon, self._pyramid_stagger_width)
-        if cache_key not in self._pyramid_schedule_cache:
-            self._pyramid_schedule_cache[cache_key] = (
-                self._build_pyramid_schedule(horizon).to(self.device)
-            )
-        schedule = self._pyramid_schedule_cache[cache_key]
+        schedule, state_schedule = self._get_pyramid_schedules(horizon)
+        t_hist = torch.ones((B, n_hist), device=self.device)
 
         for m in range(schedule.shape[0] - 1):
             t_row = schedule[m]           # (horizon,)
@@ -1555,20 +1685,32 @@ class WEAVER(nn.Module):
             dt_row = t_next_row - t_row   # (horizon,)
 
             # Build full t vector: history at t=1 (clean), future from schedule
-            t_hist = torch.ones((B, n_hist), device=self.device)
             t_future = t_row.unsqueeze(0).expand(B, -1)    # (B, horizon)
             t = torch.cat([t_hist, t_future], dim=1)        # (B, T)
+            t_state = None
+            if state_schedule is not None:
+                ts_future = state_schedule[m].unsqueeze(0).expand(B, -1)
+                t_state = torch.cat([t_hist, ts_future], dim=1)
 
-            x_pred = self.wm(xt, actions, t, memory=memory_tokens)
+            x_pred = self.wm(xt, actions, t, memory=memory_tokens, t_state=t_state, skel=skel)
 
             # Compute which future frames actually change this step
             # (frames already at t=1 or whose t doesn't change are skipped)
             active = (t_row != t_next_row)  # (horizon,) bool
-
-            if not active.any():
+            if state_schedule is not None:
+                st_active = state_schedule[m] != state_schedule[m + 1]
+                if not (active.any() or st_active.any()):
+                    continue
+            elif not active.any():
                 continue
 
             for k in x_pred:
+                if k == 'states' and state_schedule is not None:
+                    pred_future = x_pred[k][:, n_hist:]
+                    xt[k][:, n_hist:] = self._state_euler(
+                        xt[k][:, n_hist:], pred_future, ts_future,
+                        state_schedule[m + 1] - state_schedule[m], st_active)
+                    continue
                 if k in self._img_keys:
                     active_mask = active.view(1, horizon, 1, 1).float()
                     dt_k = dt_row.view(1, horizon, 1, 1)
@@ -1980,13 +2122,14 @@ class WEAVER(nn.Module):
         x1: dict[str, torch.Tensor],
         x0: dict[str, torch.Tensor],
         t: torch.Tensor,
+        t_state: Optional[torch.Tensor] = None,
     ) -> dict[str, torch.Tensor]:
         xt = {}
         for k in x1:
             if k in self._img_keys:
                 t_ = rearrange(t, 'b t -> b t 1 1')
             else:
-                t_ = rearrange(t, 'b t -> b t 1')
+                t_ = rearrange(t if t_state is None else t_state, 'b t -> b t 1')
             xt[k] = (1 - t_) * x0[k] + t_ * x1[k] 
         return xt
         
@@ -2016,6 +2159,12 @@ class WEAVER(nn.Module):
         t = torch.cat([t_history, t_future], dim=1).float()  # (B, T)
 
         return t
+
+    def sample_state_timestep(self, t: torch.Tensor) -> torch.Tensor:
+        """Per-frame state noise level: 1 w.p. ``state_clean_prob``, else U[t, 1]."""
+        t_state = t + (1 - t) * torch.rand_like(t)
+        clean = torch.rand_like(t) < self._state_clean_prob
+        return torch.where(clean, torch.ones_like(t), t_state)
 
     def _aggregate_losses(
         self,
@@ -2082,6 +2231,8 @@ class WEAVER(nn.Module):
         update_rm: bool = True,
         objects: Optional[torch.Tensor] = None,
         object_valid: Optional[torch.Tensor] = None,
+        state_valid: Optional[torch.Tensor] = None,
+        skel_input: Optional[torch.Tensor] = None,
     ) -> tuple:
 
         losses = {}
@@ -2126,7 +2277,11 @@ class WEAVER(nn.Module):
         x0 = self.sample_noise(x1)
 
         t = self.sample_timestep(B, T)
-        xt = self.interpolate(x1, x0, t)
+        t_state = self.sample_state_timestep(t) if self._state_lead else None
+        if self._states_only:
+            t_state = t
+            t = torch.cat([t[:, :self._n_history], torch.zeros_like(t[:, self._n_history:])], dim=1)
+        xt = self.interpolate(x1, x0, t, t_state)
 
         # Add Gaussian noise to history frame latents during training
         # Uses torch.cat instead of in-place assignment for torch.compile compatibility
@@ -2137,10 +2292,23 @@ class WEAVER(nn.Module):
                 noised_hist = hist + torch.randn_like(hist) * self._history_noise_std
                 xt[k] = torch.cat([noised_hist, future], dim=1)
 
+        skel = skel_on = None
+        if self._skel_cond and skel_input is not None:
+            # stage-2: skeleton from stage-1 predictions
+            skel = skel_input.to(x1['states'].dtype)
+        elif self._skel_cond:
+            # jittered GT skeleton, withheld per sample
+            sigma = self._skel_noise_max * torch.rand(B, 1, 1, device=self.device)
+            skel = x1['states'] + sigma * torch.randn_like(x1['states'])
+            skel_on = torch.rand(B, device=self.device) >= self._skel_drop_prob
+
         x_pred, aux = self.wm(
             xt, actions, t,
             memory=memory_tokens,
             return_aux=True,
+            t_state=t_state,
+            skel=skel,
+            skel_on=skel_on,
         )
 
         # Auxiliary object regression. Masked, because the detector loses the
@@ -2157,11 +2325,31 @@ class WEAVER(nn.Module):
 
         # Add Flow Matching loss function
         for key in x_pred:
+            if key in self._img_keys and self._states_only:
+                losses[f'flow/{key}'] = x_pred[key].sum() * 0.0   # keeps the graph whole
+                continue
             if key in self._img_keys:
                 t_ = rearrange(t, 'b t -> b t 1 1')
             else:
-                t_ = rearrange(t, 'b t -> b t 1')
+                t_ = rearrange(t if t_state is None else t_state, 'b t -> b t 1')
             loss = self.compute_flow_loss(x1[key], x0[key], x_pred[key], t_)
+
+            if key == 'states' and t_state is not None:
+                # no loss on states input clean (t_state == 1)
+                m = (t_state[:, self._n_history:] < 1).unsqueeze(-1).to(loss.dtype)
+                m = m.expand(-1, -1, loss.shape[-1])
+                if state_valid is not None:
+                    m = m * state_valid[:, self._n_history:].to(loss.dtype)
+                loss = loss[:, self._n_history:] * m
+                losses[f'flow/{key}'] = loss.sum() / m.sum().clamp(min=1.0)
+                continue
+
+            if key == 'states' and state_valid is not None:
+                # mean over valid channels only
+                m = state_valid[:, self._n_history:].to(loss.dtype)
+                loss = loss[:, self._n_history:] * m
+                losses[f'flow/{key}'] = loss.sum() / m.sum().clamp(min=1.0)
+                continue
 
             loss = loss[:, self._n_history:].mean(dim=-1)
             losses[f'flow/{key}'] = loss.mean()

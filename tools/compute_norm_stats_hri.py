@@ -51,12 +51,14 @@ def main() -> None:
 
     print(f"\n{'dim':<18} {'state mean':>11} {'state std':>11} "
           f"{'act mean':>11} {'act std':>11}")
-    for i, name in enumerate(STATE_NAMES[:S.shape[1]]):
-        print(f"{name:<18} {S[:, i].mean():>11.4f} {s_std[i]:>11.4f} "
-              f"{A[:, i].mean():>11.5f} {a_std[i]:>11.5f}")
+    # State may be wider than action.
+    names = json.loads(files[0].read_text()).get("state_names", STATE_NAMES)
+    for i, name in enumerate(names[:S.shape[1]]):
+        act = (f"{A[:, i].mean():>11.5f} {a_std[i]:>11.5f}" if i < A.shape[1] else "")
+        print(f"{name:<18} {S[:, i].mean():>11.4f} {s_std[i]:>11.4f} {act}")
 
-    floored = [STATE_NAMES[i] for i in range(S.shape[1])
-               if S[:, i].std() < MIN_STD or A[:, i].std() < MIN_STD]
+    floored = [names[i] for i in range(S.shape[1]) if S[:, i].std() < MIN_STD]
+    floored += [f"action {i}" for i in range(A.shape[1]) if A[:, i].std() < MIN_STD]
     if floored:
         print(f"\nnote: near-constant channels, std floored to {MIN_STD}: {floored}")
 

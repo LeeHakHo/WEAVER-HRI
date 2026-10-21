@@ -41,11 +41,12 @@ import numpy as np
 import torch
 
 from .datasets.droid import PrecomputedDroid
+from .hri_layout import Layout
 from .finetune_utils import load_finetuned
 from .generate_views import build_model, load_eval_config
 from .wm.streaming import StreamingRollout
 
-# 18-D layout, mirroring tools/hri_common.py: two agents x (origin, contact, contact).
+# 18-D control pose the keys move: two agents x (origin, contact, contact) x 3-D.
 AGENTS = {"robot": slice(0, 9), "hand": slice(9, 18)}
 
 # Held keys command a *sustained* motion, so the size that matters is not the
@@ -67,9 +68,11 @@ AGENTS = {"robot": slice(0, 9), "hand": slice(9, 18)}
 # the arm 6 cm. The human hand has no such bias (0.013-0.018 cm) because its
 # command is defined as its own next observed pose.
 REST_OFFSET_PATH = "rest_offset.npy"   # resolved under the dataset root
+# Per-agent limits for clamp_pose.
+CONTROL_LIMITS_PATH = "control_limits.json"
 
 STEP_POS = 0.003     # metres per 5 fps frame -> 14.4 cm over 9.6 s of holding
-STEP_OPEN = 0.002    # metres of extra separation per frame
+STEP_OPEN = 0.010    # metres of extra separation per frame
 STEP_TURN = 0.023    # radians per frame
 
 
@@ -162,6 +165,48 @@ def apply_controls(points: np.ndarray, move: np.ndarray, open_amt: float,
     return np.stack([o, a, b]) + move
 
 
+def load_control_limits(root: str | Path) -> dict | None:
+    """Load per-agent origin/opening limits, or None if absent."""
+    p = Path(root) / CONTROL_LIMITS_PATH
+    if not p.exists():
+        return None
+    return {a: v for a, v in json.loads(p.read_text()).items() if a in AGENTS}
+
+
+def clamp_pose(pose: np.ndarray, limits: dict | None) -> np.ndarray:
+    """Clamp an 18-D pose's origins and openings into ``limits``, preserving shape."""
+    if limits is None:
+        return pose
+    out = pose.astype(np.float64).copy()
+    for agent, lim in limits.items():
+        pts = out[AGENTS[agent]].reshape(3, 3)
+        o = pts[0].copy()
+        k = len(lim["origin_lo"])
+        o[:k] = np.clip(o[:k], lim["origin_lo"], lim["origin_hi"])
+        pts = pts + (o - pts[0])
+        a, b = pts[1], pts[2]
+        mid, half = (a + b) / 2, (a - b) / 2
+        n = np.linalg.norm(half) * 2
+        want = np.clip(n, lim["open_lo"], lim["open_hi"])
+        if n > 1e-6 and want != n:
+            half = half * (want / n)
+        pts[1], pts[2] = mid + half, mid - half
+        out[AGENTS[agent]] = pts.reshape(9)
+    return out
+
+
+def pose_to_action(poses: np.ndarray, n_actions: int, layout: Layout | None = None) -> np.ndarray:
+    """(..., 18) 3-D poses -> (..., n_actions) model actions, appending openings if present."""
+    layout = layout or Layout(3)
+    pts = layout.pose_to_model(poses)
+    if n_actions == layout.n_pose:
+        return pts
+    if n_actions != layout.n_pose + 2:
+        raise ValueError(f"unknown action layout: {n_actions}-D for {layout.d}-D points")
+    opens = np.stack([layout.opening(pts, a) for a in AGENTS], axis=-1)
+    return np.concatenate([pts, opens], axis=-1)
+
+
 def load_rest_offset(root: str | Path, device: str) -> torch.Tensor:
     """The commanded-minus-observed bias the rig holds when nothing is moving."""
     p = Path(root) / REST_OFFSET_PATH
@@ -192,11 +237,12 @@ class Normaliser:
         return s * self.s_std + self.s_mean
 
 
-def load_seed_clip(cfg, img_keys, traj_index: int, n_seed: int, device: str):
-    """Real latents / states / actions for the first ``n_seed`` frames of a val clip."""
+def load_seed_clip(cfg, img_keys, traj_index: int, n_seed: int, device: str,
+                   split: str = "val"):
+    """Real latents / states / actions for the first ``n_seed`` frames of a clip from ``split``."""
     encoder_type = "sd3" if "stable-diffusion-3" in cfg.im_encoder.name else "svd"
     dataset = PrecomputedDroid(
-        root=cfg.dataset.path, split="val", horizon=cfg.horizon, img_keys=img_keys,
+        root=cfg.dataset.path, split=split, horizon=cfg.horizon, img_keys=img_keys,
         relabel_actions=cfg.dataset.relabel_actions, normalize=cfg.dataset.normalize,
         norm_stats_path=getattr(cfg.dataset, "norm_stats_path", None),
         cache_trajectories=False, return_language=True, return_video_frames=False,
@@ -288,10 +334,12 @@ def main() -> None:
     focus = "robot"
     recording: list[np.ndarray] = []
     is_recording = False
-    target = norm.denorm_state(roll.latest_states(1))[0, 0].cpu().numpy()
+    layout = Layout.load(cfg.dataset.path)
+    target = layout.pose_from_model(norm.denorm_state(roll.latest_states(1))[0, 0].cpu().numpy())
+    limits = load_control_limits(cfg.dataset.path)
 
     def collect_actions() -> torch.Tensor:
-        """Build (1, bootstrap, 18) normalised actions from the keys held down.
+        """Build (1, bootstrap, n_actions) normalised actions from the keys held down.
 
         The action is the commanded *pose* of the three points, not a
         displacement, and the demo owns that pose: the key moves `target`,
@@ -313,10 +361,11 @@ def main() -> None:
                                  cmd[agent]["turn"])
             step[sl] = (tgt - pts).reshape(9)
         ramp = np.arange(1, bootstrap + 1)[:, None] * step[None, :]
-        chunk_cmd = target[None, :] + ramp
+        chunk_cmd = np.stack([clamp_pose(p, limits) for p in target[None, :] + ramp])
         target = chunk_cmd[-1].copy()
-        a = torch.tensor(chunk_cmd, dtype=torch.float32, device=args.device)
-        return norm.norm_action(a).view(1, bootstrap, 18)
+        a = torch.tensor(pose_to_action(chunk_cmd, len(norm.a_mean), layout), dtype=torch.float32,
+                         device=args.device)
+        return norm.norm_action(a).view(1, bootstrap, -1)
 
     # Generation runs off the main thread so the window keeps taking input while
     # the next chunk is denoising; CUDA releases the GIL for the duration.
@@ -339,8 +388,8 @@ def main() -> None:
     status = "generating..."
 
     def fmt(agent: str, st: np.ndarray) -> str:
-        pts = st[AGENTS[agent]].reshape(3, 3)
-        opening = np.linalg.norm(pts[1] - pts[2]) * 100
+        pts = layout.pose_from_model(st)[AGENTS[agent]].reshape(3, 3)
+        opening = layout.opening(st, agent) * 100
         name = agent.upper() if focus == agent else agent
         return (f"[{name:5s}] origin {pts[0][0]:+.3f} {pts[0][1]:+.3f} {pts[0][2]:+.3f}"
                 f"   opening {opening:5.1f} cm")
@@ -358,7 +407,7 @@ def main() -> None:
                     cam = (cam + 1) % len(img_keys)
                 elif event.key == pygame.K_BACKSPACE:
                     roll.seed(obs, seed_actions)
-                    target = norm.denorm_state(roll.latest_states(1))[0, 0].cpu().numpy()
+                    target = layout.pose_from_model(norm.denorm_state(roll.latest_states(1))[0, 0].cpu().numpy())
                     frames, frame_i = None, 0
                     status = "re-seeded"
                     request_next()

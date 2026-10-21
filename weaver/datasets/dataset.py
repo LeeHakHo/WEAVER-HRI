@@ -198,6 +198,7 @@ def create_dataset(
         negative_reward=cfg.negative_reward if hasattr(cfg, 'negative_reward') else True,
         annotation_dir=cfg.annotation_dir if hasattr(cfg, 'annotation_dir') else 'annotation_rewards',
         collapse_prob=cfg.collapse_prob if hasattr(cfg, 'collapse_prob') else 0.1,
+        skel_preds=getattr(cfg, 'skel_preds', None),
     )
 
     return create_dataloader(

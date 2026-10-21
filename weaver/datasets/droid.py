@@ -208,6 +208,7 @@ class PrecomputedDroid(Dataset):
         negative_reward: bool = True,
         annotation_dir: str = 'annotation_rewards',
         collapse_prob: float = 0.1,
+        skel_preds: Optional[str] = None,
 
     ):
         """
@@ -226,6 +227,9 @@ class PrecomputedDroid(Dataset):
             max_trajectories: Limit number of trajectories (for debugging)
             return_video_frames: Whether to return raw video frames (useful for saving videos)
             encoder_type: Which encoder features to use ("svd" or "sd3")
+            skel_preds: Directory of stage-1 predictions (<dir>/<split>/<traj_id>.npz).
+                If its horizon matches, windows are drawn at its anchors and each
+                sample gets ``skel``: real history states + predicted future, normalised.
         """
         self.root = Path(root)
         self.split = split
@@ -303,6 +307,7 @@ class PrecomputedDroid(Dataset):
         self._states: List[torch.Tensor] = []
         self._objects: List[Optional[torch.Tensor]] = []
         self._object_valid: List[Optional[torch.Tensor]] = []
+        self._state_valid: List[Optional[torch.Tensor]] = []
         self._actions: List[torch.Tensor] = []
         self._text_features: List[torch.Tensor] = []
         self._rewards: List[torch.Tensor] = []
@@ -337,6 +342,34 @@ class PrecomputedDroid(Dataset):
                 else:
                     self._objects.append(None)
                     self._object_valid.append(None)
+                # Per-channel state validity: from hand_point_valid (per point)
+                # or else hand_valid (per frame); robot channels always valid.
+                names = ann.get('state_names')
+                if names and 'hand_point_valid' in ann:
+                    pv = torch.tensor(ann['hand_point_valid'], dtype=torch.float32)[:len(states)]
+                    sv = torch.ones(len(states), states.shape[-1])
+                    for p, role in enumerate(('hand_origin', 'hand_contact_a', 'hand_contact_b')):
+                        cols = torch.tensor([n.startswith(role + '_') for n in names])
+                        sv[:len(pv), cols] = pv[:, p:p + 1]
+                    # hand_open is valid only if both contacts are.
+                    is_open = torch.tensor([n == 'hand_open' for n in names])
+                    sv[:len(pv), is_open] = pv[:, 1:2] * pv[:, 2:3]
+                    self._state_valid.append(sv)
+                elif names and 'hand_valid' in ann:
+                    hv = torch.tensor(ann['hand_valid'], dtype=torch.float32)[:len(states)]
+                    is_hand = torch.tensor([n.startswith('hand_') for n in names])
+                    sv = torch.ones(len(states), states.shape[-1])
+                    sv[:len(hv), is_hand] = hv[:, None]
+                    self._state_valid.append(sv)
+                else:
+                    self._state_valid.append(None)
+                # Mask cube state channels where object_valid is 0.
+                if names and 'object_valid' in ann and any(n.startswith('cube_') for n in names):
+                    if self._state_valid[-1] is None:
+                        self._state_valid[-1] = torch.ones(len(states), states.shape[-1])
+                    ov = torch.tensor(ann['object_valid'], dtype=torch.float32)[:len(states), :1]
+                    is_cube = torch.tensor([n.startswith('cube_') for n in names])
+                    self._state_valid[-1][:len(ov), is_cube] = ov
 
                 if self.return_language:
                     self._texts.append(traj.annotation['texts'][0])
@@ -349,6 +382,23 @@ class PrecomputedDroid(Dataset):
 
         if len(self.valid_trajectories) == 0:
             raise ValueError(f"No trajectories found with length >= {horizon}")
+
+        # traj index -> (anchor frames, normalised (N, horizon, n_states) stage-1 preds).
+        self._skel = {}
+        if skel_preds:
+            pdir = Path(skel_preds) / data_type
+            for ti in self.valid_trajectories:
+                z = np.load(pdir / f"{self.trajectories[ti].traj_id}.npz")
+                if z["pred"].shape[1] != horizon:
+                    self._skel = {}
+                    print(f"skel_preds: horizon {z['pred'].shape[1]} != {horizon}, not used here")
+                    break
+                pred = torch.from_numpy(z["pred"]).float()
+                if self.normalize:
+                    pred = (pred - self.norm_dict['states']['mean']) / self.norm_dict['states']['std']
+                self._skel[ti] = (z["t"].astype(int), pred)
+            if self._skel:
+                print(f"skel_preds: stage-1 predictions for {len(self._skel)} trajectories from {pdir}")
 
     def __len__(self) -> int:
         return len(self.valid_trajectories)
@@ -475,8 +525,13 @@ class PrecomputedDroid(Dataset):
         
         min_t = n_hist - 1
         max_t = len(traj) - self.horizon - 1
+        skel_k = None
         if self.use_fixed_t:
             t = n_hist - 1 + self.fixed_t
+        elif traj_idx in self._skel:
+            # Sample a window start from the stage-1 anchors.
+            skel_k = random.randrange(len(self._skel[traj_idx][0]))
+            t = int(self._skel[traj_idx][0][skel_k])
         else:
             t = random.randint(min_t, max_t) if max_t > min_t else min_t
 
@@ -536,6 +591,8 @@ class PrecomputedDroid(Dataset):
             actions[:n_hist - 1] = 0.0
 
         obs['states'] = states
+        if skel_k is not None:
+            result_skel = torch.cat([states[:n_hist], self._skel[traj_idx][1][skel_k]], dim=0)
         
 
         result = {
@@ -550,6 +607,10 @@ class PrecomputedDroid(Dataset):
         if self._objects and self._objects[traj_idx] is not None:
             result['objects'] = self._objects[traj_idx][start_idx:end_idx].clone()
             result['object_valid'] = self._object_valid[traj_idx][start_idx:end_idx].clone()
+        if self._state_valid and self._state_valid[traj_idx] is not None:
+            result['state_valid'] = self._state_valid[traj_idx][start_idx:end_idx].clone()
+        if skel_k is not None:
+            result['skel'] = result_skel
 
         # Build sparse memory frames before history, spaced by t_memory from t.
         # Memory collapse is coupled to the same `collapse` dice as history collapse:
