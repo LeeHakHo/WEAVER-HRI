@@ -206,7 +206,7 @@ denoised jointly with a flow-matching loss, each frame at its own noise level
 (`diff_forcing`). The state is therefore a generated output, not something
 integrated from the action.
 
-**Status.** The run is at step 45,000 of a configured 50,000 (`resume: true`).
+**Status.** The insertion run stopped at step 45,000; the cube task below is where the work continues.
 
 ### Phase 4 — evaluation (`scripts/eval_local.sh`)
 
@@ -292,6 +292,110 @@ Needs ~35 GB of free disk and a CUDA GPU with 16 GB.
 
 ---
 
+## Cube task: two-stage world model (current work)
+
+Since 2026-10-17 the work is on the cube collection only: `play_hri_cube_hr_{1..9}_eef`
+(a person and the robot both handling a red cube, hand tracked) and
+`play_hri_cube_robot_{1..3}_eef` (robot alone, used to train the inverse-dynamics
+model). Everything above still describes the pipeline the cube data goes through;
+this section is what changed on top of it. `tools/run_cube_pipeline.sh` runs the
+whole thing, skipping the steps whose outputs exist, and ends in `tools/run_two_stage.sh`.
+
+### Data: planar, with the cube and the openings in the state
+
+The cube task has no vertical motion worth modelling — the robot keeps a fixed
+height and the hand's z is a measurement of the table's tilt — so the dataset is
+reduced to the plane. `data/weaver_hri_cube_v3p` carries a **16-D state** and a
+**14-D action** (`layout.json`: `point_dim 2`; `weaver/hri_layout.py` reads it):
+
+```
+state   robot origin/contact_a/contact_b (xy ×3)   hand (xy ×3)   cube xy   robot_open   hand_open
+action  robot commanded (xy ×3)                    hand commanded (xy ×3)    robot_open   hand_open
+```
+
+* **Hand actions come from an inverse-dynamics model** (`tools/idm.py`, trained by
+  `tools/train_idm.py --exp idm_skel --no-images` on the robot-only episodes, where
+  observed and commanded points are both recorded). `tools/tag_hand_actions.py`
+  runs it over each hand track, so the hand's action is an estimated command with
+  the opening on the gripper's scale, rather than its own next pose as in the
+  insertion data.
+* **Cube position** from SAM 3 (`tools/extract_object_tracks.py --objects cube`)
+  is appended to the state by `tools/add_cube_to_state.py`; untracked frames are
+  interpolated.
+* **Openings** (`‖contact_a − contact_b‖`) are added as explicit channels by
+  `tools/add_opening.py --point-dim 2`, which also drops z. They get their own
+  normalisation in the model.
+* **Validation is the last minute of every recording** (`tools/resplit_tail.py`,
+  300 frames at 5 fps), nine val segments with ids `1x900`, instead of holding out
+  one whole episode.
+* `tools/write_control_files.py` produces the `rest_offset.npy` and
+  `control_limits.json` the keyboard demos read; these were written by hand before.
+
+Order, as the driver runs it: Phase 1 → IDM dataset, training, tagging → Phase 2 →
+object tracks (they need Phase 2's videos) → Phase 2 again for the annotations →
+`resplit_tail` → `add_cube_to_state` → `write_control_files` → `add_opening` →
+`compute_norm_stats_hri` after each dataset step.
+
+### Model: states first, pixels second
+
+Predicting pixels and states jointly let the cube fade out of long rollouts, so
+the model is split in two.
+
+**Stage 1** is WEAVER with `model.states_only=True`: the same LoRA finetune
+(`scripts/finetune_local.sh`), but the flow-matching loss is on the states alone
+and the image tokens are only read. 45,000 steps; `tools/run_two_stage.sh` then
+evaluates every 5,000-step checkpoint on val (`tools/precompute_stage1.py`) and
+selects the one with the lowest mean point/opening error. For run `s1p`:
+
+| ckpt | robot | hand | cube | r_open | h_open | score (cm) |
+|---|---|---|---|---|---|---|
+| 20000 | 0.52 | 0.74 | 1.46 | 0.20 | 0.31 | 0.64 |
+| 30000 | 0.49 | 0.64 | 1.26 | 0.19 | 0.26 | 0.57 |
+| **40000** | 0.46 | 0.55 | 1.28 | 0.13 | 0.23 | **0.52** |
+| 45000 | 0.52 | 0.57 | 1.26 | 0.14 | 0.24 | 0.54 |
+
+**Stage 2** renders the predicted skeleton. Two renderers exist:
+
+* `tools/skel_decoder.py` — a small transformer (`tools/train_skel_decoder.py`,
+  40,000 steps) from the anchor latent plus the predicted states to the next
+  latents. Latent MSE 0.44 on val against 0.8–1.1 for copying the anchor frame.
+* `tools/stage2_weaver.py` — a second LoRA WEAVER with `model.skel_cond=True`,
+  trained 20,000 steps on stage 1's predictions (`RUN_S2=1`).
+
+`tools/two_stage_rollout.py` replays recorded actions through both stages;
+`tools/two_stage_keyboard.py` drives them from a key script and reports how far
+each agent moved against what was commanded.
+
+### Results and the open problem
+
+On val segment 11900, errors of the predicted skeleton against the recording, in
+cm, by 8-frame window (stage-1 history from the decoder's frames):
+
+| frames | robot | hand | cube |
+|---|---|---|---|
+| 0–8 | 0.33 | 0.84 | 0.74 |
+| 16–24 | 0.47 | 1.35 | 2.05 |
+| 32–40 | 0.41 | 0.66 | 3.36 |
+
+Both agents follow commands almost exactly in the keyboard test — a 15 cm key
+script moves the robot 15.0 cm and the hand 16.0 cm, with under 1 cm of travel on
+the agent not being driven — and this is the same with either renderer.
+
+**The cube drifts.** Its error grows with the horizon (5–7 cm by 80 frames under
+the recorded actions), it creeps 1–2 cm with no key held, and a robot move with
+no contact can drag it several centimetres. The robot and hand do not have this
+problem. Fixing it — a contact-conditioned cube prediction, a stationary prior,
+or a heavier cube loss — is the next step.
+
+Videos: `data/viz/s1p_dec_*.mp4`, `s1p_s2_*.mp4` (rollouts), `s1p_grid_dec.mp4`,
+`s1p_grid_s2.mp4` (keyboard grids). Artefacts that exist only locally — the v3p
+dataset with latents, hand/object tracks, the IDM, the selected stage-1
+checkpoint, the decoder and the stage-2 checkpoint, about 2.7 GB — are mirrored
+in the HF repo `LeeHakHo/weaver-hri-cube` (`data/` and `runs/` map onto the same
+paths here).
+
+---
+
 ## Changes to the upstream repo
 
 | file | change |
@@ -306,6 +410,8 @@ Needs ~35 GB of free disk and a CUDA GPU with 16 GB.
 | `weaver/interactive.py`, `weaver/interactive_web.py` | *new* — keyboard demo, pygame and browser |
 | `tests/test_streaming.py` | *new* — index bookkeeping of `StreamingRollout` against a stub model |
 | `tools/`, `scripts/*_local.sh` | *new* — the data pipeline, diagnostics and single-GPU launchers |
+| `weaver/hri_layout.py` | *new* — 2-D/3-D state and action layout read from `layout.json` |
+| `weaver/wm/model.py` (cube) | `states_only` stage-1 mode, `skel_cond` stage-2 mode, per-channel opening normalisation, invalid-state masking |
 
 Everything else, including `generate_videos_full_memory`, is untouched: it is
 what evaluation runs on, and the streaming path is additive rather than a
