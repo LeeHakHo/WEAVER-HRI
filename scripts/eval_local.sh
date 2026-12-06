@@ -1,8 +1,5 @@
 #!/bin/bash
-# Phase 4: evaluate the finetuned world model on the HRI validation episode.
-#
-# Same two steps as scripts/evaluate_wm.sh + scripts/compute_eval_metrics.sh,
-# minus Slurm and the array sharding — one GPU, one process.
+# Evaluate the finetuned world model on the HRI validation split: one GPU, one process.
 #
 #   bash scripts/eval_local.sh
 set -euo pipefail
@@ -21,8 +18,7 @@ VAL_STEPS=${VAL_STEPS:-27}
 EVAL_HORIZON=${EVAL_HORIZON:-5}
 EVAL_BOOTSTRAP=${EVAL_BOOTSTRAP:-5}
 NUM_FRAMES=${NUM_FRAMES:-50}
-# One camera slot per entry in dataset.img_keys; the run trains on the top-down
-# view alone, so asking for view1 as well makes the metric script find nothing.
+# One camera slot per entry in dataset.img_keys.
 CAMERAS=${CAMERAS:-view0}
 
 export PYTHONPATH="$ROOT:${PYTHONPATH:-}"

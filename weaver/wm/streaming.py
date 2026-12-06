@@ -1,16 +1,8 @@
 """Chunk-at-a-time rollout, for driving the world model interactively.
 
-``WEAVER.generate_videos_full_memory`` needs the entire action sequence up
-front: it is written for replaying a recorded trajectory.  Keyboard control
-needs the opposite order — generate a few frames, show them, then read the next
-actions from whatever the user pressed.
-
-``StreamingRollout`` keeps the same frame buffer and the same
-``t_memory``-spaced memory lookups as that function, but exposes them as
-``seed()`` / ``step()``.  It deliberately does not modify the batch path: that
-one is used by evaluation and the two have different enough control flow that
-sharing the loop would complicate both.
-"""
+``StreamingRollout`` keeps the same frame buffer and ``t_memory``-spaced memory lookups as
+``WEAVER.generate_videos_full_memory``, exposed as ``seed()`` / ``step()`` so actions can be
+supplied one chunk at a time."""
 
 from __future__ import annotations
 
@@ -134,13 +126,8 @@ class StreamingRollout:
         # Store the incoming actions at head-1 .. head+bootstrap-2.
         for j in range(n_new):
             self.action_buffer[:, self._buf([self.head - 1 + j])[0]] = step_actions[:, j]
-        # The chunk the model sees runs to head+horizon-1, one slot past the
-        # last action above, and the model reads a frame's own slot when it
-        # generates that frame. Left at zero, that slot is not "no command":
-        # with normalised commanded-pose actions it orders the dataset-mean
-        # pose, and the last frame of every chunk jumped ~5 cm toward it.
-        # Repeat the last action instead -- "hold" -- until the next step()
-        # overwrites it. The batch rollout has the real next action there.
+        # The chunk the model sees runs one slot past the last action above; repeat the last
+        # action there (hold) until the next step() overwrites it.
         for p in range(self.head - 1 + n_new, self.head + self.horizon):
             self.action_buffer[:, self._buf([p])[0]] = step_actions[:, -1]
 

@@ -601,9 +601,7 @@ class PrecomputedDroid(Dataset):
             'rewards': rewards,
         }
 
-        # Object positions are a prediction target only -- never put in obs, so
-        # the model cannot read them back and has to recover them from the
-        # image. Validity comes straight from the detector.
+        # Object positions are a prediction target only, never put in obs.
         if self._objects and self._objects[traj_idx] is not None:
             result['objects'] = self._objects[traj_idx][start_idx:end_idx].clone()
             result['object_valid'] = self._object_valid[traj_idx][start_idx:end_idx].clone()

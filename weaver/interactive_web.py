@@ -1,25 +1,15 @@
 #!/usr/bin/env python3
-"""The keyboard demo, served to a browser instead of an X window.
+"""The keyboard demo of ``weaver.interactive``, served to a browser.
 
-Same thing as ``weaver.interactive`` — seed the world model with a few real
-frames, then drive both agents from the keyboard and watch it imagine — but the
-display is a web page, which is what makes it usable over a remote connection:
-no X server on the client, and a JPEG stream instead of a raw bitmap (roughly a
-twenty-fifth of the bandwidth). The model needs ~1.5 s to produce each 8-frame
-chunk anyway, so 5 fps playback loses nothing.
-
-Everything except the display is shared with the pygame version: the control
-table, ``accumulate``, ``apply_controls``, ``StreamingRollout``.
-
-No extra dependencies: the page is served by the standard library, frames go out
-as ``multipart/x-mixed-replace`` (an MJPEG stream a plain ``<img>`` renders),
-and the browser posts held keys back.
+Frames go out as an MJPEG stream (``multipart/x-mixed-replace``) from the standard-library
+HTTP server, and the browser posts held keys back. The control table, ``accumulate``,
+``apply_controls`` and ``StreamingRollout`` are shared with the pygame version.
 
     .venv/bin/python -m weaver.interactive_web \
         --checkpoint runs/weaver_hri/logs/chkpts_hri \
         --overrides dataset.path=data/weaver_hri
 
-Then open http://<host>:8420 — over Tailscale, http://100.126.38.53:8420.
+Then open http://<host>:8420.
 """
 
 from __future__ import annotations
@@ -142,16 +132,8 @@ class Demo:
         with self.lock:
             held = set(self.held)
         cmd = accumulate(held)
-        # The action is the commanded *pose* of the three points, not a
-        # displacement, so it is the target itself that goes in. With no key
-        # held apply_controls returns the current points untouched, which
-        # reads as "stay here" -- a zero vector would mean "go to the
-        # base-frame origin".
-        # The action is an absolute commanded pose, and the demo owns it: the
-        # key moves self.target, which starts at the seed. Re-reading the
-        # model's own predicted state each chunk would make "no key" mean "go
-        # to wherever you just drifted", with nothing pulling it back. Ramped
-        # across the chunk so a held key gives continuous motion.
+        # The action is the commanded pose: the keys move self.target, which starts at the seed,
+        # ramped across the chunk so a held key gives continuous motion.
         step = np.zeros(len(self.target))
         for agent, sl in AGENTS.items():
             pts = self.target[sl].reshape(3, 3)

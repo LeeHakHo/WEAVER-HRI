@@ -1,18 +1,5 @@
-"""Helpers for finetuning WEAVER onto a new state/action space on one GPU.
-
-Two problems this release's finetune path does not handle on its own:
-
-1. **A different action space.**  The released checkpoint was trained with
-   ``n_states = n_actions = 8`` (Franka joints + gripper).  Conditioning on a
-   robot *and* a human hand needs 14, which changes the first layer of every
-   state/action MLP and the state read-out.  ``load_state_dict`` is strict, so
-   those tensors have to be filtered out and left at their fresh init.
-
-2. **16 GB of VRAM.**  The world model is ~915 M parameters; a full AdamW
-   finetune needs roughly 15 GB for parameters, gradients and moments alone.
-   LoRA on the transformer blocks, with the (re-initialised) projections
-   trained densely, brings the trainable set to ~35 M.
-"""
+"""Helpers for finetuning WEAVER onto a new state/action space on one GPU: shape-tolerant
+checkpoint loading, LoRA on the transformer blocks, and optimiser groups."""
 
 from __future__ import annotations
 
@@ -88,11 +75,7 @@ def load_state_dict_shape_filtered(model: nn.Module, state_dict: dict,
 class LoRALinear(nn.Module):
     """``nn.Linear`` with a frozen base and a trainable low-rank update.
 
-    Written out rather than pulled from peft because peft rewrites parameter
-    paths (``base_model.model....``), which would break ``save_checkpoint`` /
-    ``generate_views`` round-tripping for this model.  Here the base keeps its
-    own name under ``.base`` and only ``lora_A`` / ``lora_B`` are added.
-    """
+    The base keeps its own name under ``.base``; only ``lora_A`` / ``lora_B`` are added."""
 
     def __init__(self, base: nn.Linear, rank: int, alpha: float, dropout: float = 0.0):
         super().__init__()
@@ -148,12 +131,8 @@ def apply_lora(model: nn.Module, rank: int = 32, alpha: float = 64.0,
 
 
 def freeze_for_lora(model: nn.Module, verbose: bool = True) -> tuple[int, int]:
-    """Freeze everything except the LoRA adapters and the dense-train modules.
-
-    The reward and critic heads are frozen too: their losses are switched off
-    for this finetune (no success labels exist for the play data), so training
-    them would only burn optimiser state.
-    """
+    """Freeze everything except the LoRA adapters and the dense-train modules
+    (the reward and critic heads are frozen too)."""
     trainable, frozen = 0, 0
     for name, p in model.named_parameters():
         keep = (
@@ -179,12 +158,7 @@ def freeze_for_lora(model: nn.Module, verbose: bool = True) -> tuple[int, int]:
 
 
 def rebuild_ema(model: nn.Module, beta: float = 0.9999) -> None:
-    """Re-create ``model.ema`` over the current trainable parameter set.
-
-    ``WEAVER.__init__`` snapshots ``requires_grad`` parameters when it builds the
-    EMA, which at that point is the whole 915 M world model — 3.6 GB of shadow
-    weights that are now both wrong (the set changed) and unaffordable.
-    """
+    """Re-create ``model.ema`` over the current trainable parameter set."""
     from .utils.tools import EMA
     device = next(model.parameters()).device
     model.ema = EMA(model, beta=beta)
@@ -236,9 +210,7 @@ def load_finetuned(model: nn.Module, checkpoint_dir: str, cfg,
             )
         if verbose:
             print(f"[ckpt] partial checkpoint; taking the frozen weights from {pretrained}")
-        # Onto the CPU: the pretrained checkpoint carries model + EMA + optimiser
-        # (~8 GB) and will not fit beside an already-built model on a 16 GB card.
-        # load_state_dict copies to the parameters' own device anyway.
+        # Load onto the CPU; load_state_dict copies to the parameters' device.
         base = load_checkpoint(pretrained, "cpu")
         load_state_dict_shape_filtered(model, base["model"], verbose=verbose)
         del base
@@ -275,15 +247,7 @@ def configure_optimizers_split(model: nn.Module, weight_decay: float,
                                verbose: bool = True):
     """AdamW with the freshly-initialised projections on their own learning rate.
 
-    The LoRA adapters refine weights that are already trained; the state/action
-    projections start from random because the action space changed, and they
-    have much further to travel. Running both at one rate lets the model settle
-    into ignoring whichever action channels it can predict from the images
-    instead — which is exactly what happened to the hand on the first run.
-
-    Each group carries ``lr_scale`` so the schedule can keep the ratio while it
-    warms up and decays.
-    """
+    Each group carries ``lr_scale`` so the schedule keeps the ratio while it warms up and decays."""
     groups = {}
     for name, p in model.named_parameters():
         if not p.requires_grad:

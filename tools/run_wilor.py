@@ -24,11 +24,8 @@ index in the original 30 fps video):
 Joints follow the OpenPose hand order (see ``mano_wrapper.MANO``):
 0 wrist, 1-4 thumb, 5-8 index, 9-12 middle, 13-16 ring, 17-20 pinky.
 
-Almost 90% of the frames that come out empty do so because the *detector*
-returned no box at all — typically where the hand is wrapped around the object
-it holds, so it no longer looks hand-shaped. The pose model is not the
-bottleneck. A second pass therefore reuses a neighbouring frame's box and runs
-the pose model directly on it, skipping the detector entirely.
+Frames where the detector returns no box get a second pass with a neighbouring frame's box
+(see ``propagate_boxes``).
 
 Example
 -------
@@ -62,11 +59,8 @@ def probe_video(path: Path) -> tuple[int, int, int]:
 
 
 def iter_frames(path: Path, stride: int, width: int, height: int):
-    """Yield (frame_index, RGB uint8 array) for every ``stride``-th frame.
-
-    Decoding goes through a raw ffmpeg pipe rather than OpenCV: these videos are
-    AV1 and the bundled OpenCV ffmpeg does not reliably carry an AV1 decoder.
-    """
+    """Yield (frame_index, RGB uint8 array) for every ``stride``-th frame, decoded through an
+    ffmpeg pipe (the videos are AV1)."""
     cmd = [
         "ffmpeg", "-v", "error", "-i", str(path),
         "-vf", rf"select=not(mod(n\,{stride}))",
@@ -94,19 +88,8 @@ def iter_frames(path: Path, stride: int, width: int, height: int):
 
 def pick_hand(dets: list[dict], width: int, roi_max_x: float,
               min_area: float) -> dict | None:
-    """Choose the human hand among the detections.
-
-    The detector runs at a low confidence threshold to catch the frames where
-    the hand is partly hidden behind the object it holds, so the spurious boxes
-    that come with that have to be screened out here:
-
-    * the robot gripper reads as a hand often enough, and it lives on the right
-      of the frame, so only boxes centred in the left ``roi_max_x`` fraction count;
-    * low-confidence junk boxes are much smaller than a real hand at this
-      camera distance, hence ``min_area``.
-
-    Among the survivors the largest box wins.
-    """
+    """Choose the human hand among the detections: boxes centred in the left ``roi_max_x``
+    fraction of the frame (the gripper is on the right) with at least ``min_area``; the largest wins."""
     best, best_area = None, -1.0
     for det in dets:
         if "wilor_preds" not in det:
@@ -125,18 +108,10 @@ def pick_hand(dets: list[dict], width: int, roi_max_x: float,
 
 def propagate_boxes(pipe, video: Path, stride: int, width: int, height: int,
                     rec: dict, n: int, max_distance: int, rescale: float) -> int:
-    """Second pass: re-run the pose model on missed frames with a borrowed box.
+    """Second pass: re-run the pose model on missed frames with the nearest accepted frame's box.
 
-    The hand is continuously present, so a frame the detector skipped is almost
-    always one where the hand is there but not recognisable as a hand. Taking
-    the nearest accepted frame's box and calling ``predict_with_bboxes`` runs the
-    pose model on the right image region regardless.
-
-    Only frames within ``max_distance`` of an accepted one are attempted, so a
-    genuinely hand-free stretch is not filled with a stale box. Recovered frames
-    are flagged in ``rec['propagated']``; the downstream continuity test in
-    extract_hand_tracks.py screens them like any other suspect detection.
-    """
+    Only frames within ``max_distance`` of an accepted one are attempted. Recovered frames
+    are flagged in ``rec['propagated']``."""
     accepted = np.flatnonzero(rec["found"][:n])
     if accepted.size == 0:
         return 0

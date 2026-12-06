@@ -32,11 +32,6 @@ CAM_ORDER = [
 ]
 
 # Crop applied before the resize to 320x192, per camera, as (x0, y0, x1, y1).
-# Projecting all 116k agent points into cam_high shows them spanning u[48, 471]
-# and v[62, 321] at p1..p99, so the bottom half of the table and the dark strip
-# above it never contain anything. This box keeps 99.55% of them, fixes the 4:3
-# -> 5:3 squash the resize would otherwise apply, and spends 1.23x more pixels
-# on the subject.
 CAMERA_CROP = {
     "observation.images.cam_high": (10, 40, 530, 352),
 }
@@ -73,15 +68,8 @@ STATE_NAMES = [
     for role in POINT_ROLES
     for axis in "xyz"
 ]
-# The action is the *commanded* pose of the same three points, not a delta of
-# the observed ones: that is what a policy or a teleoperator emits, and what a
-# real controller would accept. ``action_right_gripper`` dips to -0.65 mm when
-# the jaws are told to shut, which the three-point form cannot express -- a
-# negative half-separation simply swaps contact_a and contact_b and flips the
-# recovered jaw axis by 180 degrees. Those negatives carry no grip-force
-# information (they appear in 80.6% of holding frames but also 67.3% of frames
-# that shut on empty air, and 98% of them sit within 0.07 mm of zero), so
-# clipping at zero loses nothing and keeps the mapping invertible.
+# The action is the commanded pose of the same three points, not a delta of the observed
+# ones. Negative gripper commands are clipped at zero to keep the mapping invertible.
 ACTION_DIM = 18
 ACTION_NAMES = [n.replace("robot_", "robot_cmd_").replace("hand_", "hand_cmd_")
                 for n in STATE_NAMES]
@@ -99,24 +87,11 @@ HAND_POINT_JOINTS = [J_WRIST, J_THUMB_TIP, J_INDEX_TIP]
 
 
 # --- robot gripper geometry --------------------------------------------------
-#
-# The dataset records the end-effector pose and a single `obs_right_gripper`
-# number, not the three points.  Overlaying candidates on cam_high (see
-# tools/viz_hand_tracks.py) pins the geometry down:
-#
-#   contacts  the jaws separate along the EEF frame's y axis, their tips sit at
-#             the origin's x, and `obs_right_gripper` is the *half* separation —
-#             at 0.0363 the two projected points land exactly on the two
-#             fingertips, and at 0 they collapse onto the closed gripper.
-#
-#   origin    must NOT be `ee_position`: the jaws open symmetrically about it, so
-#             it is exactly the midpoint of the two contacts and carries no
-#             information — the triangle degenerates to a line and the pose is
-#             lost.  Setting it back along the approach axis puts it on the
-#             gripper body, the counterpart of the wrist sitting behind a thumb
-#             and index finger.  0.12 m both lands on the gripper's mount and
-#             matches the hand's own 11.6 cm wrist-to-contact-midpoint offset, so
-#             the two agents' triangles come out the same size.
+# The dataset records the end-effector pose and one `obs_right_gripper` value (the half
+# separation of the jaws).
+#   contacts  the jaws separate along the EEF frame's y axis, tips at the origin's x
+#   origin    set back along the approach axis onto the gripper body, so the three points
+#             span a triangle like wrist / thumb / index
 JAW_AXIS = 1              # column of R(ee_euler) the jaws open along
 APPROACH_AXIS = 0         # column of R(ee_euler) the fingers point along
 ORIGIN_SETBACK = 0.12     # metres back along the approach axis
@@ -261,16 +236,7 @@ ROBOT_COLUMNS = [
 
 def read_robot_states(repo: str, columns: list[str] | None = None,
                       n_workers: int = 16) -> dict[str, np.ndarray]:
-    """Read the small numeric columns of one episode straight from the Hub.
-
-    The depth image columns dominate these parquet files (~2 GB each), so a
-    column projection keeps the payload to a couple of megabytes — but it is
-    spread over ~180 row groups, and one serial HTTPS range request per row
-    group costs about 100 ms, so the read is entirely latency-bound. Fetching
-    the row groups in parallel (each thread with its own handle) turns ~105 s
-    into a few seconds; ``pre_buffer`` alone does not help, since it only
-    coalesces reads *within* a row group.
-    """
+    """Read the small numeric columns of one episode straight from the Hub, row groups in parallel."""
     from concurrent.futures import ThreadPoolExecutor
 
     import pyarrow as pa
@@ -299,13 +265,7 @@ def read_robot_states(repo: str, columns: list[str] | None = None,
 
 
 def hand_scale_depth(kp3d: np.ndarray, kp2d: np.ndarray, fx: float) -> np.ndarray:
-    """Depth of the wrist from MANO's metric hand size and its pixel size.
-
-    Uses the wrist -> middle-MCP segment, which is rigid and almost always
-    visible.  Independent of WiLoR's assumed focal length (its ``pred_cam_t``
-    is computed with FOCAL_LENGTH=5000, ~20x this camera's real focal), so this
-    is the reliable monocular scale cue.
-    """
+    """Depth of the wrist from MANO's metric hand size and its pixel size (wrist -> middle-MCP)."""
     kp3 = np.asarray(kp3d, dtype=np.float64)
     kp2 = np.asarray(kp2d, dtype=np.float64)
     s_m = np.linalg.norm(kp3[..., J_MIDDLE_MCP, :] - kp3[..., J_WRIST, :], axis=-1)

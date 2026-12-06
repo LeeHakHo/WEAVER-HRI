@@ -1,21 +1,9 @@
 #!/usr/bin/env python3
-"""Does the predicted skeleton actually follow the commanded action?
-
-Nothing in the code adds the action to the state.  The action is an input, the
-state is a separate output, and the relation ``state[t+1] = state[t] +
-action[t]`` -- which holds by construction in the data -- is only ever learned,
-never enforced.  So in a rollout the skeleton can quietly drift away from what
-was commanded while the action channel is ignored.
-
-This replays the recorded actions and compares three trajectories:
+"""Compare the predicted skeleton with the commanded action on a replayed clip.
 
     predicted    what out_prj['states'] produces, fed back each chunk
-    commanded    the action itself, which is already an absolute target pose
+    commanded    the action itself, an absolute target pose
     recorded     the ground truth
-
-The real arm lags its own command by about 1.2 cm, so ``commanded`` is not a
-trajectory anyone reaches exactly.  What matters is whether the model lags it
-by a similar amount or drifts away entirely.
 
     .venv/bin/python tools/state_vs_action.py \
         --checkpoint runs/weaver_hri/logs/chkpts_hri \

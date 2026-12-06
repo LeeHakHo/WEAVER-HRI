@@ -1,21 +1,8 @@
 #!/usr/bin/env python3
-"""Does the imagined video actually follow a *commanded* action?
+"""Drive one seed with a constant command in each direction and measure, per variant:
 
-``counterfactual_rollout.py`` answers this for actions replayed from the
-recording. The interactive demo asks something harder: a constant command held
-for many frames, which the training set never contains — it moves an origin by a
-median of 0.3-0.4 cm per frame and never sustains more than ~1 cm/frame for long.
-
-So this drives the same seed with a constant command in each direction and
-measures two things per variant:
-
-  state   how far the model's own predicted state travelled, against what was
-          commanded — the conditioning reaching the state read-out
-  pixels  mean absolute difference from the do-nothing rollout — the
-          conditioning reaching the image
-
-A variant that moves the state but not the pixels means the action is being
-registered and then ignored by the generator.
+  state   how far the model's predicted state travelled, against what was commanded
+  pixels  mean absolute difference from the do-nothing rollout
 
     .venv/bin/python tools/test_action_following.py \
         --checkpoint runs/weaver_hri/logs/chkpts_hri \
@@ -129,19 +116,13 @@ def main() -> None:
         roll.seed(obs, seed_actions)
         start = norm.denorm_state(roll.latest_states(1))[0, 0].cpu().numpy()
         frames, commanded = [], np.zeros(len(start))
-        # The command is an absolute pose, so the target is ours to hold: start
-        # it at the seed and move it by the key alone. Re-reading the model's
-        # own state each chunk, as this used to, makes "no key" mean "go to
-        # wherever you just drifted" -- a random walk with nothing pulling it
-        # back, which showed up as 14 cm of travel under an empty command.
+        # The command is an absolute pose: the target starts at the seed and moves by the key alone.
         target = start.copy()
 
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
             for chunk_i in range(args.chunks):
                 cmd = accumulate(keys if chunk_i < hold_chunks else [])
-                # One command per frame, ramped across the chunk: a repeated
-                # vector would ask for a single step and then a hold, not the
-                # continuous motion a held key should mean.
+                # One command per frame, ramped across the chunk, so a held key gives continuous motion.
                 step = np.zeros(len(target))
                 for agent, sl in AGENTS.items():
                     pts = target[sl].reshape(3, 3)
@@ -162,9 +143,6 @@ def main() -> None:
         moved[name] = (start, end, commanded)
 
     # Split the travel into the part along the command and the part across it.
-    # The arm wanders ~6 cm under an empty command, so a bare |end - start|
-    # mixes obedience with drift, flattering or penalising a variant depending
-    # on which way the drift happened to point.
     print(f"{'variant':<12} {'agent':<6} {'commanded':>10} {'along cmd':>10} "
           f"{'ratio':>7} {'across':>8} {'pixels vs still':>16}")
     print("-" * 80)

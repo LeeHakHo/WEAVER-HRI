@@ -64,11 +64,8 @@ class EMA:
 
     def load_state_dict(self, state):
         self.ema.load_state_dict(state)
-        # EMAModel.load_state_dict swaps in the checkpoint's tensors verbatim,
-        # and checkpoint.pt is loaded onto the CPU because model + EMA +
-        # optimiser do not fit beside the built model on a 16 GB card. Put the
-        # shadow weights back where the tracked parameters live, or the first
-        # step() after a resume mixes cuda and cpu tensors.
+        # The checkpoint is loaded onto the CPU; move the EMA shadow weights to the tracked
+        # parameters' device.
         if self.params:
             self.to(self.params[0].device)
 
@@ -140,12 +137,9 @@ def save_checkpoint(
 ):
     """Save checkpoint to a single checkpoint.pt file (atomic overwrite).
 
-    With ``trainable_only`` the model entry keeps just the parameters that carry
-    gradients. Under LoRA that is ~34 M of 1.16 B — a few hundred megabytes
-    instead of 5 GB per save — and the frozen remainder (the pretrained world
-    model, the SD3 VAE, CLIP) is recovered from the pretrained checkpoint at load
-    time. The saved state is tagged so loaders know which kind they are holding.
-    """
+    With ``trainable_only`` the model entry keeps just the parameters that carry gradients;
+    the frozen remainder is recovered from the pretrained checkpoint at load time. The saved
+    state is tagged so loaders know which kind they are holding."""
     print (f'Saving model at step: {step} at {chkpt_dir}')
     model_state = model.state_dict()
     if trainable_only:

@@ -1,28 +1,17 @@
 #!/usr/bin/env python3
-"""Phase 2: LeRobot HRI-insertion episode -> WEAVER preprocessed dataset.
+"""LeRobot HRI episode -> WEAVER preprocessed dataset.
 
-Produces exactly the layout ``datasets/README.md`` specifies, so the stock
-dataloader (``weaver/datasets/droid.py``) can read it:
+Produces the layout ``datasets/README.md`` specifies, read by ``weaver/datasets/droid.py``:
 
     <out_root>/
       annotation_rewards/{train,val}/<id>.json
       videos/{train,val}/<id>.mp4           192x960, cam_high|cam_low|cam_wrist, 5 fps
       latents/{train,val}/<id>_sd3.npz      'latents' (3, T, 60, 256) float16
 
-Each 30 fps episode is subsampled by ``--stride`` (6 -> 5 fps, the rate WEAVER
-was pretrained at) and cut into fixed-length segments, each becoming its own
-trajectory.  One ~3000-frame episode makes a poor training set of size one; the
-segments give the sampler something to shuffle and keep random access cheap.
-
-States and actions are written into the annotation directly, in the unified
-18-D layout from ``hri_common``: three base-frame points per agent, so the
-gripper and the hand are described identically.  Actions are state deltas
-between consecutive *video* frames, matching the semantics of WEAVER's
-``relabel_actions`` path.
-
-Frames are resized (not cropped) from 640x480 to 320x192, the same squash
-``datasets/preprocess_droid_ood.py`` applies, so the whole workspace stays in
-view.
+Each 30 fps episode is subsampled by ``--stride`` (6 -> 5 fps) and cut into fixed-length
+segments, each its own trajectory. States and actions are written into the annotation in
+the unified layout from ``hri_common``: three base-frame points per agent, the action being
+the commanded pose of those points. Frames are cropped, then resized to 320x192.
 
 Example
 -------
@@ -57,12 +46,7 @@ LATENT_SPATIAL_SIZE = 4      # saved at 60x256; WEAVER._reshape_features re-pool
 
 
 def download_video(repo: str, cam_key: str, dest: Path) -> Path:
-    """Fetch one camera's episode video, unless it is already on disk.
-
-    Downloads straight to ``dest`` rather than through ``hf_hub_download``: the
-    hub cache would keep a second ~400 MB copy of every episode video, and these
-    files are read once and deleted.
-    """
+    """Fetch one camera's episode video straight to ``dest``, unless it is already on disk."""
     if dest.exists():
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -77,12 +61,7 @@ def download_video(repo: str, cam_key: str, dest: Path) -> Path:
 def decode_resized(path: Path, stride: int, n_expect: int | None = None,
                    max_frames: int | None = None,
                    crop: tuple[int, int, int, int] | None = None) -> np.ndarray:
-    """Decode every ``stride``-th frame, cropped then resized to (CAM_H, CAM_W).
-
-    Cropping first means the resize no longer has to squash 4:3 into 5:3, and
-    the pixels it does keep land on the part of the table where something
-    happens. -> (T, H, W, 3) uint8.
-    """
+    """Decode every ``stride``-th frame, cropped then resized to (CAM_H, CAM_W). -> (T, H, W, 3) uint8."""
     vf = rf"select=not(mod(n\,{stride}))"
     if crop:
         x0, y0, x1, y1 = crop
@@ -166,18 +145,9 @@ def build_actions(robot: dict, states: np.ndarray, frame_index: np.ndarray,
                   hand_cmd: np.ndarray | None = None) -> np.ndarray:
     """The commanded pose of both agents' three points, (T, 18) in metres.
 
-    Not a difference of observed states. A delta of observations says how far
-    the arm *went*, which is feedback; a policy or a teleoperator emits where
-    the arm should *go*. Only the second can drive the model, and only the
-    second carries contact: the jaws are commanded shut while the object holds
-    them at ~2.6 cm, and that gap is the grasp.
-
-    The robot's command is the recorded ``action_right_ee_*`` pose, run through
-    the same ``robot_points`` as the observation so the two are comparable. The
-    gripper command is clipped at zero (see GRIPPER_CMD_FLOOR).
-
-    The hand's command is ``hand_cmd`` (T, 3, 3) if given, else its next-frame position.
-    """
+    The robot's command is the recorded ``action_right_ee_*`` pose run through ``robot_points``,
+    with the gripper command clipped at zero (see GRIPPER_CMD_FLOOR). The hand's command is
+    ``hand_cmd`` (T, 3, 3) if given, else its next-frame position."""
     n_raw = len(robot["action_right_ee_position"])
     f = np.clip(frame_index, 0, n_raw - 1)
     cmd_grip = np.maximum(robot["action_right_gripper"][f].reshape(-1),
@@ -266,9 +236,7 @@ def main() -> None:
         print(f"  hand actions: IDM-estimated ({args.hand_actions})")
     actions = build_actions(robot, states, frame_index, hand_cmd)
 
-    # Object positions never enter the state or the action: the model predicts
-    # them from a head of its own and never reads them back, so it has to
-    # recover them from the image rather than copying the previous value.
+    # Object positions are a prediction target only; they never enter the state or the action.
     objects = obj_valid = None
     if args.objects is not None:
         o = np.load(args.objects)
@@ -362,9 +330,7 @@ def main() -> None:
 
         seg_states = states[start:end]
         seg_actions = actions[start:end].copy()
-        # The last frame of a segment has no successor. Zero is not "no command"
-        # any more -- it would order both agents to the base-frame origin -- so
-        # repeat the previous command, which reads as "hold".
+        # The last frame of a segment has no successor: repeat the previous command (hold).
         if len(seg_actions) > 1:
             seg_actions[-1] = seg_actions[-2]
 
@@ -391,8 +357,7 @@ def main() -> None:
             **({"objects": objects[start:end].astype(np.float32).tolist(),
                 "object_valid": obj_valid[start:end].astype(int).tolist()}
                if objects is not None else {}),
-            # No success labels exist for this play data and the reward/critic
-            # heads are disabled during finetuning, so this is a constant.
+            # No success labels: constant reward.
             "reward_progress": [0.0] * (end - start),
             "source_frame_index": frame_index[start:end].astype(int).tolist(),
         }

@@ -1,30 +1,19 @@
 #!/usr/bin/env python3
 """Stage 2 of hand-track extraction: WiLoR output -> 3 hand points in base frame.
 
-Consumes the ``.npz`` written by ``tools/run_wilor.py`` (which runs in the
-separate ``.venv-wilor``) and produces the hand half of the unified 18-D state —
-the same three-point description the robot gripper gets (see ``hri_common``):
+Consumes the ``.npz`` written by ``tools/run_wilor.py`` and produces the hand half of the
+state, the same three-point description as the robot gripper (see ``hri_common``):
 
     points   (T, 3, 3)  wrist, thumb tip, index tip in the robot base frame, metres
     valid    (T,)       all three points were measured in this frame
 
-Every point is obtained the same way: WiLoR's projected 2-D keypoint, lifted by
-the depth camera.  Nothing depends on MANO's 3-D pose fit, which matters because
-WiLoR's left/right classification flickers and a mirrored fit corrupts the 3-D
-joints while leaving the 2-D keypoints essentially intact.
+Each point is WiLoR's projected 2-D keypoint lifted by the depth camera:
 
-Depth handling:
-
-1.  **MANO scale** seeds the lookup — the wrist->middle-MCP segment has a known
-    metric length and a measured pixel length, so ``z = fx * s_m / s_px``.
-    WiLoR's own ``pred_cam_t`` is unusable here: it assumes focal 5000 against
-    this camera's real 604, putting the hand ~18 m away.
-2.  **The depth sensor** then measures each point.  Colour and depth have
-    different intrinsics *and* extrinsics, so each colour ray is walked into the
-    depth camera, read there, and re-intersected with the ray rather than
-    indexing the depth image at the colour pixel.  A point whose own reading is
-    missing or implausible falls back to the wrist's depth, which costs at most
-    the hand's few-centimetre depth extent under this top-down camera.
+1.  MANO scale seeds the lookup: the wrist->middle-MCP segment has a known metric length
+    and a measured pixel length, so ``z = fx * s_m / s_px``.
+2.  The depth sensor then measures each point. Each colour ray is walked into the depth
+    camera, read there, and re-intersected with the ray. A point whose reading is missing
+    or implausible falls back to the wrist's depth.
 
 Example
 -------
@@ -52,10 +41,7 @@ CAM_KEY = "observation.images.cam_high"
 DEPTH_WINDOW = 5          # half-width of the depth median patch, pixels
 N_POINTS = len(HAND_POINT_JOINTS)
 
-# Plausible region for a hand in the robot base frame, in metres.  The robot's
-# own end-effector spans x[-0.13, 0.21] y[-0.11, 0.21] z[0.06, 0.26] and the
-# human works to its +y side, so this box is generous but still rejects the
-# metres-off positions a bad monocular scale estimate produces.
+# Plausible region for a hand in the robot base frame, metres.
 WORKSPACE = ((-0.25, 0.75), (-0.25, 0.95), (-0.08, 0.55))
 
 # Max fingertip-to-wrist depth difference (m) before falling back to the wrist's; None = off.
@@ -232,8 +218,7 @@ def refine_with_depth(repo: str, cam: CameraCalib, uv: np.ndarray, z_seed: np.nd
     def probe(frame_index: int, img: np.ndarray) -> np.ndarray:
         return np.array([sample_patch(img, u, v) for u, v in lookup[frame_index]])
 
-    # Reading the depth column costs ~2 GB per episode, so cache the samples.
-    # They are a pure function of the WiLoR output, hence the uvd check.
+    # Cache the depth samples, keyed on the WiLoR pixels.
     raw = None
     if cache is not None and cache.exists():
         c = np.load(cache)
@@ -254,10 +239,8 @@ def refine_with_depth(repo: str, cam: CameraCalib, uv: np.ndarray, z_seed: np.nd
         print("  no usable depth readings; keeping the MANO-scale estimate")
         return z, used
 
-    # Lift each reading into the base frame, then re-intersect with the colour
-    # ray through its own detected pixel so the result stays consistent with the
-    # 2-D detection.  The sensor is trusted on its own merits; the monocular cue
-    # only seeds the first depth-pixel lookup.
+    # Lift each reading into the base frame, then re-intersect with the colour ray through
+    # its detected pixel.
     for _ in range(iters):
         p_base = cam.depth_px_to_base(uvd, z_sensor)
         z_new = cam.base_to_cam(p_base)[..., 2]
@@ -265,12 +248,8 @@ def refine_with_depth(repo: str, cam: CameraCalib, uv: np.ndarray, z_seed: np.nd
         used = ok.copy()
         uvd = depth_pixels(z)
 
-    # A fingertip whose reading sits far from the wrist's is the table or the
-    # grasped object showing through; fall back to the wrist's depth there.
-    # This assumes every probe belongs to one object a few centimetres deep,
-    # which is true of a hand and false of probes spread over several separate
-    # objects -- there, point 0 is not an anchor for anything else, so callers
-    # tracking more than one object pass anchor_spread=False.
+    # A fingertip whose reading sits far from the wrist's falls back to the wrist's depth.
+    # Callers tracking several separate objects pass anchor_spread=False.
     stray = below = np.zeros_like(used)
     if anchor_spread:
         wrist_z = z[:, 0]
@@ -371,9 +350,8 @@ def main() -> None:
         print(f"  dropped {dropped.sum()} frames with a point outside the workspace")
     valid &= in_box
 
-    # WiLoR's left/right call flickers on 10-20% of frames.  A mirrored fit can
-    # change which finger a joint index lands on, so those frames survive only
-    # if all three points stay continuous with the confidently-tracked path.
+    # Frames where WiLoR's left/right call flipped are kept only if all three points stay
+    # continuous with the confidently-tracked path.
     is_right = raw["is_right"]
     if valid.any():
         majority = int(np.bincount(is_right[valid].astype(int), minlength=2).argmax())

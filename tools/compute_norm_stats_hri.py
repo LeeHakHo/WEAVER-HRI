@@ -1,10 +1,6 @@
 #!/usr/bin/env python3
-"""Normalisation statistics for the 14-D HRI state/action space.
-
-``datasets/compute_norm_stats.py`` rebuilds states from DROID's joint-position
-columns and reads ``annotations/``; this dataset carries its states and actions
-on the annotation directly, under ``annotation_rewards/``.  Output format is
-identical, so ``dataset.norm_stats_path`` consumes it unchanged.
+"""Normalisation statistics for an HRI dataset, whose states and actions are stored on the
+annotations (``annotation_rewards/``). Output format matches ``datasets/compute_norm_stats.py``.
 
     .venv/bin/python tools/compute_norm_stats_hri.py --data-root data/weaver_hri
 """

@@ -379,12 +379,8 @@ class FlowWM(nn.Module):
         })
         self.out_prj['states'] = nn.Linear(n_embed, n_states, bias=False)
 
-        # Object positions are predicted but never fed back in. Putting them in
-        # the state vector instead would let the model copy the previous value
-        # forward and score well without ever grounding it in the image, which
-        # is the opposite of the point: this loss exists to force the latent to
-        # encode where the objects are. Deliberately outside out_prj, whose
-        # keys are the flow-matching targets.
+        # Object positions are predicted by a head of their own and never fed back in. Kept
+        # outside out_prj, whose keys are the flow-matching targets.
         self.out_prj_objects = (nn.Linear(n_embed, n_objects * 3, bias=False)
                                 if n_objects else None)
 
@@ -2427,9 +2423,7 @@ class WEAVER(nn.Module):
             skel_on=skel_on,
         )
 
-        # Auxiliary object regression. Masked, because the detector loses the
-        # cube or the bowl in a few percent of frames and a fabricated target
-        # there would teach the model to put the object in the wrong place.
+        # Auxiliary object regression, masked where the detector lost the object.
         if 'objects' in aux and objects is not None:
             pred = aux['objects'][:, self._n_history:]
             tgt = objects[:, self._n_history:]

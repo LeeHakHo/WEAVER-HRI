@@ -10,16 +10,6 @@ from the same base frame:
     contact_a   jaw tip +                  thumb tip
     contact_b   jaw tip -                  index tip
 
-The robot's origin is set back along the approach axis rather than being
-``ee_position``: the jaws open symmetrically about that point, so it would be
-exactly the midpoint of the two contacts and the triangle would be degenerate.
-
-The robot overlay is what validates the whole chain.  Its coordinates never pass
-through the hand pipeline, so when the two jaw points land on the two fingertips
-and collapse as the gripper closes, the calibration, the base-frame convention,
-the projection code *and* the jaw geometry are confirmed at once — and the hand,
-which takes the identical path, is then trustworthy too.
-
 Pass ``--wilor`` to also draw the 21-joint skeleton the hand points come from.
 
     .venv/bin/python tools/viz_hand_tracks.py \
@@ -45,8 +35,7 @@ from hri_common import (  # noqa: E402
 )
 from extract_hand_tracks import CAM_KEY, fetch_calibration  # noqa: E402
 
-# BGR. The origin is white; the two contacts share a colour per agent so that
-# "these two points are what closes" reads at a glance.
+# BGR. The origin is white; the two contacts share a colour per agent.
 ROBOT_COLOR = (90, 180, 255)       # amber
 HAND_COLOR = (120, 255, 140)       # green
 

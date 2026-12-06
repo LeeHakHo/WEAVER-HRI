@@ -78,10 +78,8 @@ def inherit_pretrained_config(cfg_dict: dict, pretrained_cfg: dict | None) -> di
 
     pretrained_dataset = pretrained_cfg.get("dataset", {})
     cfg_dict.setdefault("dataset", {})
-    # img_keys / image_size must match the pretrained tokenisation. n_states and
-    # n_actions must NOT be inherited: finetuning onto a different action space
-    # (e.g. robot EEF + human hand) is the whole point of changing them, and the
-    # affected projections are handled by load_state_dict_shape_filtered.
+    # img_keys / image_size must match the pretrained tokenisation; n_states and n_actions
+    # are not inherited (see load_state_dict_shape_filtered).
     for key in ["img_keys", "image_size"]:
         if key in pretrained_dataset:
             cfg_dict["dataset"][key] = pretrained_dataset[key]
@@ -204,12 +202,7 @@ def enable_activation_checkpointing(model, master_process: bool):
 
 def save_validation_videos(raw_model, valid_video_iter, cfg, img_keys, vid_dir, step,
                            n_batches: int = 1, use_wandb: bool = False):
-    """Write a few GT-vs-prediction clips.
-
-    Each clip is an autoregressive rollout over ``eval_video_frames`` and costs
-    about a minute, so the batch count is kept low: this is a sanity glance
-    between checkpoints, not the evaluation (that is scripts/eval_local.sh).
-    """
+    """Write a few GT-vs-prediction rollout clips."""
     raw_model.eval()
     n_vids = 4
     sample_idx = 0
@@ -244,9 +237,7 @@ def save_validation_videos(raw_model, valid_video_iter, cfg, img_keys, vid_dir, 
             imageio.mimwrite(path, frames, fps=5)
             if use_wandb:
                 import wandb
-                # Hand wandb the file just written, not the raw array: passing an
-                # array makes it re-encode through moviepy, an extra dependency
-                # for a video that already exists on disk.
+                # Log the file just written rather than the raw array.
                 wandb.log({f"valid/rollout_{sample_idx}": wandb.Video(path, format="mp4")},
                           step=step)
             sample_idx += 1
@@ -320,9 +311,7 @@ def main():
     if not os.path.exists(os.path.join(load_dir, "checkpoint.pt")):
         raise FileNotFoundError(f"No checkpoint.pt found in {load_dir}")
 
-    # Onto the CPU, not the GPU: checkpoint.pt carries model + EMA + optimiser
-    # (~8 GB), which does not fit beside the built model on a 16 GB card.
-    # load_state_dict copies to the parameters' device anyway.
+    # Load onto the CPU; load_state_dict copies to the parameters' device.
     ckpt = load_checkpoint(load_dir, "cpu")
 
     # A finetune checkpoint already contains the LoRA adapters, so the wrappers

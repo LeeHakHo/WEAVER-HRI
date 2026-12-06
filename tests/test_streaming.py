@@ -1,10 +1,6 @@
-"""Index bookkeeping of StreamingRollout, checked against a stub model.
-
-The alignment this verifies is easy to get wrong and expensive to debug through
-a 915M-parameter model: which actions reach which chunk, which frames the
-history window holds, where predictions land in the buffer, and which frames the
-sparse memory looks at.  The stub records every call and returns recognisable
-latents, so each of those can be asserted exactly.
+"""Index bookkeeping of StreamingRollout, checked against a stub model: which actions reach
+which chunk, which frames the history window holds, where predictions land in the buffer, and
+which frames the sparse memory looks at.
 
     .venv/bin/python -m pytest tests/test_streaming.py -q
 """
@@ -150,9 +146,7 @@ def test_action_chunk_covers_history_and_future():
     # ... then the new ones, which drive the frames that get kept ...
     assert torch.equal(chunk[n_hist - 1:n_hist - 1 + roll.bootstrap],
                        step_actions[0, :, 0])
-    # ... and the tail repeats the last action. It must not stay zero: the
-    # model reads a frame's own slot, and a zero there is a command to the
-    # dataset-mean pose once actions are normalised absolute poses.
+    # ... and the tail repeats the last action (a zero would command the dataset-mean pose).
     assert torch.all(chunk[n_hist - 1 + roll.bootstrap:] == step_actions[0, -1, 0])
 
 
@@ -184,9 +178,7 @@ def test_step_before_seed_is_an_error():
 
 
 # --- the shared three-point controls ---------------------------------------
-# Both agents are {origin, contact_a, contact_b}, so one set of operations has to
-# mean the same thing for a parallel-jaw gripper and for a thumb and index
-# finger. These pin down that meaning.
+# Both agents are {origin, contact_a, contact_b}; the same operations apply to both.
 
 def _triple():
     return np.array([[0.0, 0.0, 0.0], [0.0, 0.05, 0.0], [0.0, -0.05, 0.0]])

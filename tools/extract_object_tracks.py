@@ -1,22 +1,8 @@
 #!/usr/bin/env python3
 """Cube and bowl positions in the robot's base frame, one 3-D point each.
 
-The world model has no channel describing the objects, so over a long rollout
-the cube fades out of the image -- at step 20,000 it was gone 13.4 s in and
-never came back, while the hand, which does have state and action channels,
-stayed put for all 179 frames.  An explicit object position gives the training
-loss something to hold onto.
-
-Detection is SAM 3 with a text prompt.  The colour-threshold version this
-replaces did not work: human skin (82, 45, 29) passes a "red" test, so what it
-tracked as the bowl was the person's hand, split into two components, while the
-actual bowl -- grey, (53, 56, 58) -- was never detected at all.
-
-``--objects`` selects which objects to track (default: all).
-
-Depth comes from the sensor, sampled at several points inside the mask rather
-than at its centroid.  The bowl is hollow, so a centroid can fall in the
-opening and the depth camera then measures the table underneath.
+Detection is SAM 3 with a text prompt; ``--objects`` selects which objects to track
+(default: all). Depth comes from the sensor, sampled at several points inside the mask.
 
     .venv/bin/python tools/extract_object_tracks.py \
         --repo LeeHakHo/play_hri_insertion_1_eef --hand data/hand_tracks/ds1.npz \
@@ -146,10 +132,7 @@ def main() -> None:
     tcp = (rp[:, 1] + rp[:, 2]) / 2
 
     uv = np.where(np.isfinite(pts), to_original_pixels(pts), 0.0)
-    # anchor_spread is the hand pipeline's "every probe is within a few cm of
-    # probe 0" rule. Here probe 0 is a point on the cube and probes 9-17 are on
-    # the bowl, which is usually further than that, so the rule would throw the
-    # bowl away -- it cost 14% of its frames before this was turned off.
+    # Probes cover separate objects, so the hand pipeline's anchor rule is off.
     labels = [f"{nm}[{k}]" for nm in names for k in range(N_SAMPLES)]
     z, used = refine_with_depth(args.repo, cam, uv, cam.base_to_cam(tcp)[:, 2],
                                 fi, np.ones(T, bool),

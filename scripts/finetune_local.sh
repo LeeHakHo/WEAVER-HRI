@@ -1,17 +1,6 @@
 #!/bin/bash
-# Finetune WEAVER on a single consumer GPU (developed against a 16 GB RTX 4080).
-#
-# Differences from scripts/finetune.sh, which assumes 4xH100 under Slurm:
-#   * one process, no torchrun / DDP
-#   * LoRA on the transformer blocks (LORA_RANK), so only ~35M of the ~915M
-#     world-model parameters carry optimiser state
-#   * torch.compile off — it interacts badly with the swapped-in LoRA modules
-#     and buys little at batch size 2
-#   * reward and critic losses off: this play data has no success labels
-#   * an 18-D state/action space: three base-frame points per agent, where
-#     the action is the COMMANDED pose of those points rather than a delta
-#     of the observed ones -- that is what a policy emits, and the gap
-#     between commanded and observed jaws is the grasp
+# Finetune WEAVER on a single 16 GB GPU: one process, LoRA on the transformer blocks
+# (LORA_RANK), torch.compile off, reward and critic losses off.
 #
 #   bash scripts/finetune_local.sh
 set -euo pipefail
@@ -26,33 +15,25 @@ EXP_NAME=${EXP_NAME:-weaver_hri}
 FINETUNE_SUFFIX=${FINETUNE_SUFFIX:-hri}
 TRAIN_STEPS=${TRAIN_STEPS:-20000}
 BATCH_SIZE=${BATCH_SIZE:-2}
-# 4, not 8: the run this resumes from used 4 (effective batch 8) at 1.79 s/step.
-# Changing it mid-run would double the step time and shift the effective batch.
+# Effective batch = BATCH_SIZE * GRAD_ACCUM.
 GRAD_ACCUM=${GRAD_ACCUM:-4}
 LORA_RANK=${LORA_RANK:-32}
-# The state/action projections are re-initialised because the action space
-# changed, so they start much further from their target than the LoRA adapters.
+# Learning-rate multiplier of the re-initialised state/action projections.
 PROJ_LR_MULT=${PROJ_LR_MULT:-10}
-# Only the top-down view. The wrist camera is mounted on the gripper and rarely
-# shows the person's hand at all, so half the image tokens had nothing for the
-# hand action to explain.
+# Top-down view only.
 IMG_KEYS=${IMG_KEYS:-"['exterior_1_left']"}
 LR=${LR:-3e-5}
-# Cube and bowl, predicted by a head of their own and never fed back in,
-# so the latent has to carry where they are. 0 disables the head.
+# Objects predicted by an auxiliary head (never fed back in). 0 disables the head.
 N_OBJECTS=${N_OBJECTS:-2}
 OBJECT_LOSS_SCALE=${OBJECT_LOSS_SCALE:-0.1}
 # 1: mask unmeasured hand points (annotation hand_point_valid) out of the state loss.
 MASK_INVALID_HAND=${MASK_INVALID_HAND:-1}
 N_WORKERS=${N_WORKERS:-4}
-# Diagnostics (val metrics + rollout clips) cost ~10 min each, so they run a few
-# times over the run rather than every couple of thousand steps.
+# Validation metrics and rollout clips every DIAG_FREQ steps.
 DIAG_FREQ=${DIAG_FREQ:-4000}
 CKPT_FREQ=${CKPT_FREQ:-1000}
 USE_WANDB=${USE_WANDB:-False}
-# No API key is configured on this machine and wandb.init() hard-fails
-# without one. Offline is what the previous run used; `wandb sync <run-dir>`
-# uploads the history later if a key is added.
+# Offline by default; `wandb sync <run-dir>` uploads the history later.
 export WANDB_MODE=${WANDB_MODE:-offline}
 WANDB_PROJECT=${WANDB_PROJECT:-weaver-hri}
 WANDB_ENTITY=${WANDB_ENTITY:-None}
@@ -73,8 +54,7 @@ echo "proj lr x  : $PROJ_LR_MULT"
 echo "diagnostics: every $DIAG_FREQ steps   checkpoints: every $CKPT_FREQ"
 echo "wandb      : $USE_WANDB ${USE_WANDB:+($WANDB_PROJECT)}"
 
-# -u: stdout is a redirected file here, and block buffering would hide
-# ~40 minutes of step logs behind a 4 KB buffer.
+# -u: unbuffered step logs when stdout is redirected to a file.
 exec "$PY" -u -m weaver.finetune \
   --mode defaults \
   --pretrained_dir "$PRETRAINED_DIR" \

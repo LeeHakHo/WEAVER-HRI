@@ -49,29 +49,13 @@ from .wm.streaming import StreamingRollout
 # 18-D control pose the keys move: two agents x (origin, contact, contact) x 3-D.
 AGENTS = {"robot": slice(0, 9), "hand": slice(9, 18)}
 
-# Held keys command a *sustained* motion, so the size that matters is not the
-# per-frame step but where it lands after a few seconds of holding. Over 48
-# frames (9.6 s) the training set moves an origin by a median of 11.5 cm, a p90
-# of 21.4 cm and a p99 of 29.5 cm. The earlier 0.8 cm/frame reaches 38.4 cm over
-# that window -- past the p99 -- and the model tracks it at only 0.63-0.78 of
-# what was asked. 0.3 cm/frame lands at 14.4 cm, just above the median, and
-# tracking rises to 0.80-1.18. The per-frame figure looked reasonable on its own
-# (the p85 of single-frame motion); it was holding it down that went
-# out of distribution.
-# What the data calls "not moving" is not a zero gap between the commanded and
-# the observed pose. On the 33% of training frames where the arm's origin moves
-# less than 0.1 mm, the command still sits a steady (-0.05, 0.16, 0.58) cm from
-# the observation at the origin, and the commanded jaws are about 1 cm wider
-# than the measured ones -- a standing bias of the teleoperation rig, not
-# tracking lag. Commanding the observed pose exactly therefore reads as "go
-# 0.6 cm lower and close a little", which is why an empty command used to walk
-# the arm 6 cm. The human hand has no such bias (0.013-0.018 cm) because its
-# command is defined as its own next observed pose.
+# rest_offset.npy: the commanded-minus-observed pose of the robot at rest, added to the
+# target so that an empty command means "stay".
 REST_OFFSET_PATH = "rest_offset.npy"   # resolved under the dataset root
 # Per-agent limits for clamp_pose.
 CONTROL_LIMITS_PATH = "control_limits.json"
 
-STEP_POS = 0.003     # metres per 5 fps frame -> 14.4 cm over 9.6 s of holding
+STEP_POS = 0.003     # metres per 5 fps frame
 STEP_OPEN = 0.010    # metres of extra separation per frame
 STEP_TURN = 0.023    # radians per frame
 
@@ -341,14 +325,8 @@ def main() -> None:
     def collect_actions() -> torch.Tensor:
         """Build (1, bootstrap, n_actions) normalised actions from the keys held down.
 
-        The action is the commanded *pose* of the three points, not a
-        displacement, and the demo owns that pose: the key moves `target`,
-        which starts at the seed. Re-reading the model's own predicted state
-        each chunk instead would make "no key" mean "go to wherever you just
-        drifted" -- nothing pulls it back, and the arm wanders under an empty
-        command. It is ramped across the chunk so a held key gives continuous
-        motion rather than one step and a hold.
-        """
+        The action is the commanded pose of the three points: the keys move `target`, which
+        starts at the seed, ramped across the chunk so a held key gives continuous motion."""
         nonlocal target
         pressed = pygame.key.get_pressed()
         held = [name for code, name in keymap.items() if pressed[code]]

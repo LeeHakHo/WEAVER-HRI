@@ -1,24 +1,13 @@
 #!/usr/bin/env python3
-"""Does the world model actually listen to each agent separately?
-
-FID/FVD on replayed ground-truth actions cannot answer that: a model that
-ignored the hand channels entirely could still score well by predicting the
-most likely continuation.  So this replays the *same* validation clip four
-times from the *same* seed, changing only which half of the 18-D action vector
-is live:
+"""Replay one validation clip from the same seed with each agent's actions switched on or off.
 
     full    both agents follow the recorded commands
     robot   robot follows the recording, the hand is commanded to hold still
     hand    the hand follows the recording, the robot is commanded to hold still
     frozen  both commanded to hold still
 
-The action is the commanded *pose* of the three points, so holding still means
-commanding the pose the agent currently occupies -- read back from the rollout
-each chunk. A zero action would instead order the agent to the base-frame
-origin.
-
-The output is a labelled grid video, ground truth on top.  If the hand moves in
-"robot" or the arm moves in "hand", the conditioning did not separate.
+Holding still means commanding the pose the agent currently occupies, read back from the
+rollout each chunk. The output is a labelled grid video, ground truth on top.
 
     .venv/bin/python tools/counterfactual_rollout.py \
         --checkpoint runs/weaver_hri/logs/chkpts_hri \
@@ -43,14 +32,8 @@ from weaver.wm.streaming import StreamingRollout  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hri_common import HAND_SLICE, ROBOT_SLICE  # noqa: E402
 
-# Each variant sets a mode per agent: the recorded action, a true physical
-# zero ("hold still"), or the recorded action permuted in time.
-#
-# A shuffled channel is the noise floor for that channel: identical empirical
-# distribution and per-frame magnitudes, including the hand's heavy tails, but
-# no correspondence with the video. It must be applied *per agent* — shuffling
-# both at once mostly measures what a scrambled robot arm does to the image,
-# which says nothing about the hand.
+# Each variant sets a mode per agent: the recorded action, hold still, or the recorded
+# action permuted in time (shuffled per agent).
 LIVE, HOLD, SHUF = "live", "hold", "shuffle"
 VARIANTS = {
     "full": (LIVE, LIVE),
@@ -135,11 +118,8 @@ def main() -> None:
     print(f"val trajectory {traj_id}, {n_seed} seed frames, "
           f"{args.n_steps} imagined frames, camera {cam}")
 
-    # The action is a commanded pose now, not a delta, so a zero action is not
-    # "hold still" -- it orders both agents to the base-frame origin. Holding
-    # still means commanding the pose the agent is already in, which is only
-    # known once the rollout has produced it, so the held channels have to be
-    # filled in chunk by chunk rather than up front.
+    # Holding still means commanding the agent's current pose, which is only known once the
+    # rollout has produced it, so held channels are filled in chunk by chunk.
     phys = actions * norm.a_std + norm.a_mean
 
     renders = {}
@@ -183,10 +163,8 @@ def main() -> None:
         vg = f"{mad(renders[name], gt_t):9.2f}" if gt_t is not None else "        -"
         print(f"{name:<11} {vf:>10.2f} {vg}")
 
-    # The judgement. Magnitude ("does this channel move the image more than
-    # noise would") and direction ("does it move the image toward the truth")
-    # are different questions, and only the second one is the goal: the hand is
-    # a small object, so a correct hand prediction need not move many pixels.
+    # Magnitude (how much a channel moves the image) and direction (whether it moves the
+    # image toward the truth).
     if gt_t is not None:
         print(f"\n{'channel':<8} {'live err':>9} {'shuf err':>9} {'gain':>7} "
               f"{'move':>7} {'floor':>7} {'x':>6}")
