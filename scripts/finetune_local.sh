@@ -82,6 +82,7 @@ exec "$PY" -u -m weaver.finetune \
   --lora_rank "$LORA_RANK" \
   --projection_lr_mult "$PROJ_LR_MULT" \
   $([ "$MASK_INVALID_HAND" = 1 ] && echo --mask_invalid_states) \
+  ${INIT_FROM:+--init_from "$INIT_FROM"} \
   scratch_dir="$WEAVER_DIR/runs/${EXP_NAME}" \
   exp_name="$EXP_NAME" \
   use_wandb=$USE_WANDB \

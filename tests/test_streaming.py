@@ -50,7 +50,7 @@ class StubModel:
         self.memory_calls.append(memory_obs[f"{IMG_KEY}_features"][..., 0, 0].clone())
         return torch.zeros(memory_obs["states"].shape[0], 1, 1)
 
-    def generate_latent_rollouts_cached(self, x1, actions, memory_tokens=None):
+    def generate_latent_rollouts_cached(self, x1, actions, memory_tokens=None, state_constraints=None):
         self.calls.append({"actions": actions.clone(),
                            "history": x1[IMG_KEY][:, :self._n_history, 0, 0].clone()})
         B, T = actions.shape[:2]

@@ -277,6 +277,9 @@ def main():
                              "from their target than the LoRA adapters and a "
                              "shared rate lets the model settle into ignoring "
                              "the action channels it can guess from the images.")
+    parser.add_argument("--init_from", type=str, default=None,
+                        help="a finetune checkpoint file whose weights start this run (step 0, "
+                             "fresh optimiser); layers it lacks keep their init")
     parser.add_argument("overrides", nargs="*")
     args = parser.parse_args()
     if args.lora_alpha is None:
@@ -343,6 +346,10 @@ def main():
     if use_lora and not resume_finetune:
         apply_lora(model, args.lora_rank, args.lora_alpha, args.lora_dropout,
                    verbose=master_process)
+    if args.init_from and not resume_finetune:
+        init = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        load_state_dict_shape_filtered(model, init["model"], verbose=master_process)
+        del init
     if use_lora:
         freeze_for_lora(model, verbose=master_process)
 
@@ -467,6 +474,8 @@ def main():
             # Only present when the auxiliary object head is enabled.
             obj_str = (f" | Obj: {loss_log['aux/objects'].item():.6f}"
                        if 'aux/objects' in loss_log else "")
+            obj_str += (f" | Probe: {loss_log['aux/probe'].item():.6f}"
+                        if 'aux/probe' in loss_log else "")
             print(
                 f"Step: {step} | Time: {time.time() - t0:.3f}s"
                 f" | Total: {loss_accum.item():.6f}"

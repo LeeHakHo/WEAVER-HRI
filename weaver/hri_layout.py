@@ -1,6 +1,6 @@
 """Point layout of HRI state/action vectors, d = 3 or 2 (planar), from <dataset>/layout.json.
 
-    state   robot 3 pts | hand 3 pts | cube | [robot_open, hand_open]
+    state   robot 3 pts | hand 3 pts | cube | [robot_open, hand_open]     (no cube slot when "cube": false)
     action  robot 3 pts | hand 3 pts |        [robot_open, hand_open]
 """
 from __future__ import annotations
@@ -14,22 +14,27 @@ LAYOUT_PATH = "layout.json"      # resolved under the dataset root
 
 
 class Layout:
-    def __init__(self, point_dim: int = 3):
+    def __init__(self, point_dim: int = 3, cube: bool = True):
         if point_dim not in (2, 3):
             raise ValueError(f"point_dim must be 2 or 3, got {point_dim}")
         d = self.d = point_dim
         self.agents = {"robot": slice(0, 3 * d), "hand": slice(3 * d, 6 * d)}
         self.n_pose = 6 * d                       # both agents' points
-        self.cube = slice(6 * d, 7 * d)
-        self.n_points = 7                         # 6 agent points + the cube
+        self.has_cube = cube
+        self.cube = slice(6 * d, 7 * d) if cube else slice(6 * d, 6 * d)
+        self.n_points = 7 if cube else 6          # 6 agent points (+ the cube)
+        self.open = slice(self.cube.stop, self.cube.stop + 2)
 
     @classmethod
     def load(cls, root: str | Path) -> "Layout":
         p = Path(root) / LAYOUT_PATH
-        return cls(json.loads(p.read_text())["point_dim"]) if p.exists() else cls(3)
+        if not p.exists():
+            return cls(3)
+        m = json.loads(p.read_text())
+        return cls(m["point_dim"], m.get("cube", True))
 
     def save(self, root: str | Path) -> None:
-        (Path(root) / LAYOUT_PATH).write_text(json.dumps({"point_dim": self.d}) + "\n")
+        (Path(root) / LAYOUT_PATH).write_text(json.dumps({"point_dim": self.d, "cube": self.has_cube}) + "\n")
 
     def points(self, x, n: int = 7):
         """(..., >= n*d) -> (..., n, d): the first ``n`` points."""

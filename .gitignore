@@ -32,3 +32,6 @@ demos/**
 /runs/
 .venv*/
 *.bak
+
+# local secrets
+.env

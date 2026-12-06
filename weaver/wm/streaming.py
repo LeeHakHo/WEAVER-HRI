@@ -85,7 +85,7 @@ class StreamingRollout:
         n_act = min(actions.shape[1], T0)
         self.action_buffer[:, self.buf_offset:self.buf_offset + n_act] = actions[:, :n_act]
 
-        self.head = T0
+        self.head = self.seed_head = T0
         self._B, self._device, self._dtype = B, device, dtype
 
     # -- internals -----------------------------------------------------------
@@ -109,8 +109,11 @@ class StreamingRollout:
     # -- stepping ------------------------------------------------------------
 
     @torch.no_grad()
-    def step(self, step_actions: torch.Tensor) -> Dict[str, torch.Tensor]:
+    def step(self, step_actions: torch.Tensor, state_constraints=None) -> Dict[str, torch.Tensor]:
         """Generate the next ``bootstrap`` frames.
+
+        ``state_constraints`` (see ``weaver.wm.constraints``) index the chunk's
+        future frames, so frame 0 is the first one returned here.
 
         ``step_actions`` is (B, bootstrap, A); ``step_actions[:, j]`` is the
         action that produces frame ``head + j``.  It is stored at buffer index
@@ -157,7 +160,8 @@ class StreamingRollout:
         memory_tokens = self._memory_tokens()
         gen = (self.model.generate_latent_rollouts_cached if self.use_cache
                else self.model.generate_latent_rollouts)
-        xt = gen(x1_chunk, actions_chunk, memory_tokens=memory_tokens)
+        xt = gen(x1_chunk, actions_chunk, memory_tokens=memory_tokens,
+                 state_constraints=state_constraints)
         # full chunk (history + horizon), for stage-2 decoding
         self.last_chunk = xt
 
@@ -168,6 +172,12 @@ class StreamingRollout:
         self.head += self.bootstrap
 
         return self.model.decode_obs(new, chunk_size=16)
+
+    def rewind(self) -> None:
+        """Drop the last step's frames so the next ``step()`` regenerates them."""
+        if self.head - self.bootstrap < self.seed_head:
+            raise RuntimeError("nothing generated to rewind")
+        self.head -= self.bootstrap
 
     @torch.no_grad()
     def latest_states(self, n: int = 1) -> torch.Tensor:
