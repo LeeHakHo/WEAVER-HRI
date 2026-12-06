@@ -123,9 +123,20 @@ class SkelDecoder(nn.Module):
         return x + self(x, tau, anchor, s_anchor, s_target, k)
 
     @torch.no_grad()
-    def sample(self, anchor, s_anchor, s_target, k, steps: int = 20):
+    def sample(self, anchor, s_anchor, s_target, k, steps: int = 20, fix_mask=None, fix_value=None,
+               fix_steps=None):
+        """``fix_mask`` (B, 240) tokens or (B, 240, 64) entries forced to ``fix_value`` (B, 240, 64) for the
+        first ``fix_steps`` steps (all if None); the rest is generated around them."""
         x = torch.randn_like(anchor)
+        if fix_mask is not None and fix_mask.dim() == 2:
+            fix_mask = fix_mask[..., None]
         for i in range(steps):
             tau = torch.full((x.shape[0],), i / steps, device=x.device)
-            x = x + self(x, tau, anchor, s_anchor, s_target, k) / steps
+            v = self(x, tau, anchor, s_anchor, s_target, k)
+            if fix_mask is not None and (fix_steps is None or i < fix_steps):
+                # project the clean estimate x + (1 - tau) v, then back to a velocity
+                left = 1 - i / steps
+                x1_hat = torch.where(fix_mask, fix_value.to(x.dtype), x + left * v)
+                v = (x1_hat - x) / left
+            x = x + v / steps
         return x

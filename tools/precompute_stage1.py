@@ -86,7 +86,7 @@ def main() -> None:
                                 t=np.array(anchors), pred=pred.astype(np.float32), gt=gt.astype(np.float32))
             err = np.linalg.norm(L.points(pred - gt, 6), axis=-1).mean() * 100
             cube = (np.linalg.norm((pred - gt)[..., L.cube], axis=-1).mean() * 100
-                    if pred.shape[-1] > L.n_pose else float("nan"))
+                    if L.has_cube and pred.shape[-1] > L.n_pose else float("nan"))
             print(f"{split} {traj.traj_id}: {len(anchors)} chunks, point error {err:.2f} cm, cube {cube:.2f} cm",
                   flush=True)
 

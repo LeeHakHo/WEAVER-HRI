@@ -136,7 +136,7 @@ def main() -> None:
     rec = sts[t0 + 1:t0 + 1 + n_steps]
     print(f"val trajectory {traj.traj_id}, frames {t0 + 1}..{t0 + n_steps}, stage-1 history: {args.frames}\n")
     L = Layout.load(cfg.dataset.path)
-    parts = {**L.agents, "cube": L.cube}
+    parts = {**L.agents, **({"cube": L.cube} if L.has_cube else {})}
     print(f"{'frames':<8}" + "".join(f"{p:>10}" for p in parts) + f"{'r_open':>10}{'h_open':>10}"
           "   (mean point / opening error vs recorded, cm)")
     for a0 in range(0, n_steps, 8):

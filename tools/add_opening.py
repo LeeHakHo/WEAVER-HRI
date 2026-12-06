@@ -74,7 +74,7 @@ def main() -> None:
     for extra in ("rest_offset.npy", "control_limits.json"):
         if (args.src / extra).exists():
             shutil.copy(args.src / extra, args.out / extra)
-    Layout(args.point_dim).save(args.out)
+    Layout(args.point_dim, cube=any(x.startswith("cube") for x in s_names)).save(args.out)
     print(f"wrote {n} annotations to {args.out} (point_dim {args.point_dim})")
 
 

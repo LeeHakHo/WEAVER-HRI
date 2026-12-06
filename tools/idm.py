@@ -12,6 +12,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import os
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -127,6 +129,9 @@ ROBOT_OPENING_ANCHORS_CM = (0.0, ROBOT_HOLD_CM, OPEN_MAX_CM)
 
 def hand_opening_anchors(points: np.ndarray) -> np.ndarray:
     """(T, 3, 3) cm -> the hand's (p1, holding, p99) opening, cm."""
+    if os.environ.get("HAND_OPENING") == "shift":
+        # constant grip: only move the holding width onto the gripper's, no stretch
+        return np.asarray(ROBOT_OPENING_ANCHORS_CM) + hold_offset(points)
     opening = np.linalg.norm(points[:, 1] - points[:, 2], axis=-1)
     lo, hi = np.percentile(opening, [1, 99])
     hold = ROBOT_HOLD_CM + hold_offset(points)

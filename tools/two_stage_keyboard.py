@@ -30,6 +30,7 @@ from weaver.interactive import (                           # noqa: E402
     AGENTS, Normaliser, accumulate, apply_controls, clamp_pose, load_control_limits,
     load_rest_offset, load_seed_clip, pose_to_action,
 )
+from weaver.wm.constraints import HoldDims                  # noqa: E402
 from weaver.wm.streaming import StreamingRollout           # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -126,6 +127,7 @@ class Rollout:
         roll = StreamingRollout(model, horizon=self.cfg.horizon, bootstrap=self.cfg.eval_bootstrap)
         roll.seed(self.obs, self.seed_actions)
         b = roll.bootstrap
+        hold = [HoldDims(L.cube)] if self.args.hold_cube else None
         start = self.obs["states"][0, -1].cpu().numpy() * s_std + s_mean
         target = L.pose_from_model(start)   # commanded pose
         raw = list(self.obs[f"{key}_features"][0])
@@ -150,7 +152,7 @@ class Rollout:
                         pose_to_action(chunk_cmd + self.rest, len(self.norm.a_mean), L), dtype=torch.float32, device=dev))
 
                     anchor = roll.head - 1
-                    roll.step(act.view(1, b, -1))
+                    roll.step(act.view(1, b, -1), state_constraints=hold)
                     rel = list(range(roll.head - b, roll.head))
                     new_s = roll.frame_buffer["states"][:, roll._buf(rel)].float()
                     if s2 is not None:
@@ -184,7 +186,8 @@ class Rollout:
         vid = torch.cat(frames).clamp(0, 1).permute(0, 2, 3, 1).numpy()
         states = np.stack(states)
         cube = np.zeros((len(states), 3))
-        cube[:, :L.d] = states[:, L.cube]
+        if L.has_cube:
+            cube[:, :L.d] = states[:, L.cube]
         opens = np.stack([L.opening(states, a) for a in AGENTS], axis=-1)
         return L.pose_from_model(states), cube, opens, np.stack(targets), labels, vid
 
@@ -252,6 +255,7 @@ def main() -> None:
     ap.add_argument("--grid-chunks", type=int, nargs=2, default=[3, 2], metavar=("FWD", "BACK"))
     ap.add_argument("--no-limits", action="store_true", help="don't clamp targets to the training range")
     ap.add_argument("--val-steps", type=int, default=16)
+    ap.add_argument("--hold-cube", action="store_true", help="constrain the cube to stay where the seed left it")
     ap.add_argument("--decoder-steps", type=int, default=20)
     ap.add_argument("--scale", type=float, default=2)
     ap.add_argument("--out", type=Path, required=True)
