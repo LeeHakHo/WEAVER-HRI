@@ -10,6 +10,11 @@ The datasets are LeRobot v2.1 recordings of a Trossen stationary arm doing
 robot's joints; here the world model is told what *both* agents do, so at
 inference you can move either one and watch the consequences.
 
+The document follows the order of the work: the insertion task and the shared
+pipeline first, then the [cube task](#cube-task-two-stage-world-model) with its
+two-stage model, the [skeleton map](#stage-2-with-a-skeleton-map) for stage 2, and
+the [eggplant task](#eggplant-task).
+
 ---
 
 ## The 18-D action space: both agents as three points
@@ -292,9 +297,9 @@ Needs ~35 GB of free disk and a CUDA GPU with 16 GB.
 
 ---
 
-## Cube task: two-stage world model (current work)
+## Cube task: two-stage world model
 
-Since 2026-10-17 the work is on the cube collection only: `play_hri_cube_hr_{1..9}_eef`
+The cube collection is `play_hri_cube_hr_{1..9}_eef`
 (a person and the robot both handling a red cube, hand tracked) and
 `play_hri_cube_robot_{1..3}_eef` (robot alone, used to train the inverse-dynamics
 model). Everything above still describes the pipeline the cube data goes through;
@@ -354,13 +359,17 @@ selects the one with the lowest mean point/opening error. For run `s1p`:
 | **40000** | 0.46 | 0.55 | 1.28 | 0.13 | 0.23 | **0.52** |
 | 45000 | 0.52 | 0.57 | 1.26 | 0.14 | 0.24 | 0.54 |
 
-**Stage 2** renders the predicted skeleton. Two renderers exist:
+**Stage 2** renders the predicted skeleton. Three renderers exist; the third is the
+one the current results use (see *Stage 2 with a skeleton map* below):
 
 * `tools/skel_decoder.py` — a small transformer (`tools/train_skel_decoder.py`,
   40,000 steps) from the anchor latent plus the predicted states to the next
   latents. Latent MSE 0.44 on val against 0.8–1.1 for copying the anchor frame.
 * `tools/stage2_weaver.py` — a second LoRA WEAVER with `model.skel_cond=True`,
-  trained 20,000 steps on stage 1's predictions (`RUN_S2=1`).
+  trained 20,000 steps on stage 1's predictions (`RUN_S2=1`). The skeleton reaches
+  it as one embedding added to each frame's action token.
+* the same stage-2 WEAVER with `model.skel_map`, which also draws the skeleton
+  onto the image patch tokens.
 
 `tools/two_stage_rollout.py` replays recorded actions through both stages;
 `tools/two_stage_keyboard.py` drives them from a key script and reports how far
@@ -384,8 +393,11 @@ the agent not being driven — and this is the same with either renderer.
 **The cube drifts.** Its error grows with the horizon (5–7 cm by 80 frames under
 the recorded actions), it creeps 1–2 cm with no key held, and a robot move with
 no contact can drag it several centimetres. The robot and hand do not have this
-problem. Fixing it — a contact-conditioned cube prediction, a stationary prior,
-or a heavier cube loss — is the next step.
+problem. `weaver/wm/constraints.py` can fix or relate state dimensions while a
+chunk denoises (`HoldDims`, `Relation`: the cube grasped, pushed or released by an
+agent); `tools/relation_eval.py` measures the cube error on recorded pushes and
+grasps with and without them, and `tools/claude_verifier.py` asks a vision-language
+model which relation should have held in the rendered frames.
 
 Videos: `data/viz/s1p_dec_*.mp4`, `s1p_s2_*.mp4` (rollouts), `s1p_grid_dec.mp4`,
 `s1p_grid_s2.mp4` (keyboard grids). Artefacts that exist only locally — the v3p
@@ -393,6 +405,127 @@ dataset with latents, hand/object tracks, the IDM, the selected stage-1
 checkpoint, the decoder and the stage-2 checkpoint, about 2.7 GB — are mirrored
 in the HF repo `LeeHakHo/weaver-hri-cube` (`data/` and `runs/` map onto the same
 paths here).
+
+---
+
+## Stage 2 with a skeleton map
+
+With the skeleton only on the action token, the stage-2 WEAVER has to work out
+where each point lands in the image by itself, and the hand and the cube lose
+their place after the first chunk. `model.skel_map` gives every image patch the
+skeleton directly.
+
+**Projection.** The planar state keeps (x, y) per point and each point sits at a
+fixed height, so its pixel position is a homography of (x, y).
+`tools/skel_map.py` writes one 3x3 matrix per point, from the normalised state to
+pixels in the 320x192 frame, to `<dataset>/skel_map.json`:
+
+```bash
+.venv/bin/python tools/skel_map.py --data-root data/weaver_hri_cube_v3p
+.venv/bin/python tools/skel_map.py --data-root data/weaver_hri_cube_v3p --check data/viz/skel_map_check.jpg
+```
+
+`--check` draws the projected skeleton on recorded frames. `--calib-repo` and
+`--z-from` select another camera calibration and the 3-D dataset the point
+heights are taken from.
+
+**Map.** `FlowWM.add_skel_map` (`weaver/wm/model.py`) evaluates one Gaussian per
+point on a sub-grid inside every patch, and a zero-initialised linear layer adds
+the result to the patch tokens of the top-down camera, for history and future
+frames alike. Two variants:
+
+| | sub-grid per patch | sigma | channels |
+|---|---|---|---|
+| `skel_map` | 4x4 | 6 px | one per point |
+| `skel_map_fine=True` | 8x8 | 2.5 px | one per point, plus the origin→contact and contact→contact segments of the robot and the hand |
+
+**Training.** Same launcher, a larger adapter (110 M trainable parameters):
+
+```bash
+DATASET_PATH=$PWD/data/weaver_hri_cube_v3p EXP_NAME=weaver_cube_s1p_s2map_fine \
+N_OBJECTS=0 DIAG_FREQ=0 TRAIN_STEPS=20000 LORA_RANK=128 LR=2e-4 PROJ_LR_MULT=1.5 \
+EXTRA_OVERRIDES="dataset.n_states=16 dataset.n_actions=14 model.skel_cond=True \
+  model.skel_map=$PWD/data/weaver_hri_cube_v3p/skel_map.json model.skel_map_fine=True \
+  model.skel_drop_prob=0.0 model.skel_noise_max=0.0 model.loss_scale.states=0.0 \
+  dataset.skel_preds=$PWD/<stage-1 predictions from tools/precompute_stage1.py>" \
+bash scripts/finetune_local.sh
+```
+
+**Does it draw what the skeleton says?** `tools/s2_eval.py` feeds stage 2 the
+recorded states instead of stage 1's, so only the renderer is measured: latent MSE
+against the recorded frames, the IoU of each entity's colour mask near its
+skeleton, and the cube centroid error. Eight val clips, 40 generated frames, step
+20,000 of each run:
+
+| stage 2 | latent MSE | robot IoU | hand IoU | cube IoU | cube error (px) |
+|---|---|---|---|---|---|
+| action token only | 0.132 | 0.78 | 0.51 | 0.50 | 18.6 |
+| + skeleton map (4x4) | 0.093 | 0.89 | 0.81 | 0.83 | 1.9 |
+| + fine skeleton map | 0.095 | 0.88 | 0.79 | 0.80 | 2.6 |
+
+**Full model on the cube task** (stage 1 `s1p` step 40,000 + fine-map stage 2).
+Errors are of stage 1's predicted states against the tracked labels:
+
+* replay of recorded actions, three val clips, 40 generated frames: robot 0.56 cm,
+  hand 0.94 cm, cube 1.77 cm;
+* keyboard, 15 cm commanded per axis: robot 14.9 / 14.6 cm (x / y), hand
+  15.4 / 14.9 cm, with 0.5–1.4 cm of travel on the agent not being driven.
+
+`weaver/wm/state_probe.py` (trained by `tools/train_state_probe.py`) is an optional
+frozen network that reads the states back from stage 2's clean-frame estimate and
+adds a loss against the skeleton it was asked to draw (`model.state_probe`,
+`model.loss_scale.probe`). It is off by default and not used in the numbers above.
+
+---
+
+## Eggplant task
+
+`play_hri_eggplant_bucket_robot_human_{1..12}_eef`: the robot carries an eggplant
+and the person holds the bucket it goes into. Twelve 10-minute recordings, cut
+into 168 train and 12 val clips of 40 s (the last minute of each recording is
+val). The pipeline is the cube task's, with three differences:
+
+* **No tracked object.** The state is the two agents only: a **14-D state** and a
+  **14-D action** (`layout.json`: `{"point_dim": 2, "cube": false}`).
+  `weaver/hri_layout.py` drops the cube slot, and the tools that report a cube
+  error skip it.
+* **The hand's actions come from the cube task's inverse-dynamics model**; no
+  robot-only eggplant recordings are needed for it.
+* **`HAND_OPENING=shift`** when tagging and building annotations: the hand's
+  opening is shifted so its holding width matches the gripper's, without the
+  stretch onto the gripper's stroke used for the cube (the hand's grip is
+  constant in this task).
+
+```bash
+export HAND_OPENING=shift
+REPO_PREFIX=play_hri_eggplant_bucket_robot_human_ TAG_PREFIX=egghr bash tools/run_phase1.sh 1 2 3 4 5 6 7 8 9 10 11 12
+for n in $(seq 1 12); do
+  .venv/bin/python tools/tag_hand_actions.py --hand data/hand_tracks/dsegghr$n.npz --out data/hand_actions/dsegghr$n.npz
+done
+OUT=data/weaver_hri_eggplant REPO_PREFIX=play_hri_eggplant_bucket_robot_human_ TAG_PREFIX=egghr \
+  TASK="put eggplant in bucket" VAL="12" BASE_OFFSET=20000 bash tools/run_phase2.sh 1 2 3 4 5 6 7 8 9 10 11 12
+.venv/bin/python tools/resplit_tail.py --src data/weaver_hri_eggplant --out data/weaver_hri_eggplant_v3
+.venv/bin/python tools/write_control_files.py --data-root data/weaver_hri_eggplant_v3
+.venv/bin/python tools/add_opening.py --point-dim 2 --src data/weaver_hri_eggplant_v3 --out data/weaver_hri_eggplant_v3p
+.venv/bin/python tools/compute_norm_stats_hri.py --data-root data/weaver_hri_eggplant_v3p \
+    --out data/weaver_hri_eggplant_v3p/norm_stats_cmd.json
+```
+
+**Training.** Stage 1 is the states-only WEAVER for 40,000 steps
+(`dataset.n_states=14 dataset.n_actions=14 model.states_only=True
+model.loss_scale.states=1.0`, `N_OBJECTS=0`); `tools/precompute_stage1.py` then
+writes its predictions for both splits. Stage 2 is the fine skeleton map above with
+six points (`dataset.n_states=14`, the eggplant dataset's `skel_map.json`), LoRA
+rank 128.
+
+**Results so far.** Stage 2 was stopped at step 17,000 of 20,000; the numbers are
+from that checkpoint, measured as for the cube task:
+
+* replay, three val clips, 40 generated frames: robot 0.67 cm, hand 0.57 cm;
+* keyboard, 15 cm commanded: robot 15.9 / 15.0 cm (x / y); hand 14.2 cm in x, and
+  8.4 cm of the 8.8 cm its y command is limited to; 0.9–2.0 cm of travel on the
+  agent not being driven;
+* the hand's open/close key has no visible effect yet.
 
 ---
 
@@ -412,6 +545,10 @@ paths here).
 | `tools/`, `scripts/*_local.sh` | *new* — the data pipeline, diagnostics and single-GPU launchers |
 | `weaver/hri_layout.py` | *new* — 2-D/3-D state and action layout read from `layout.json` |
 | `weaver/wm/model.py` (cube) | `states_only` stage-1 mode, `skel_cond` stage-2 mode, per-channel opening normalisation, invalid-state masking |
+| `weaver/wm/model.py` (stage 2) | `skel_map` / `skel_map_fine` skeleton map, state constraints during sampling, optional state-probe loss |
+| `weaver/wm/constraints.py` | *new* — `HoldDims` and `Relation` constraints on the generated states |
+| `weaver/wm/state_probe.py` | *new* — frozen network reading states from a latent frame |
+| `weaver/finetune.py` | `--init_from`: start a run from another finetune's weights |
 
 Everything else, including `generate_videos_full_memory`, is untouched: it is
 what evaluation runs on, and the streaming path is additive rather than a
