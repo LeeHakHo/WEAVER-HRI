@@ -47,7 +47,8 @@ class Relation:
     """Cube-agent relation on contiguous future ``frames``, from the frame before them onward.
 
         grasped  cube = agent contact midpoint + its offset at the reference frame
-        pushed   cube = reference cube + the agent's displacement along ``direction`` (>= 0)
+        pushed   cube = reference cube + the agent's displacement along ``direction`` (>= 0);
+                 with no ``direction``, its whole displacement (the cube keeps its offset to the agent's centre)
         released cube = reference cube
 
     Geometry is computed in metres; ``mean``/``std`` undo the state normalisation.
@@ -64,8 +65,6 @@ class Relation:
         frames = list(frames)
         if frames != list(range(frames[0], frames[0] + len(frames))):
             raise ValueError("frames must be contiguous and ascending")
-        if kind == "pushed" and direction is None:
-            raise ValueError("pushed needs a direction")
         self.kind, self.agent, self.frames, self.d = kind, agent, frames, d
         self.mean, self.std = mean, std
         self.direction = None if direction is None else torch.as_tensor(direction, dtype=torch.float32)
@@ -93,6 +92,8 @@ class Relation:
             new = cube_ref.expand_as(cur[..., self.cube])
         elif self.kind == "grasped":
             new = self._grip(cur) + (cube_ref - self._grip(ref)[:, None])
+        elif self.direction is None:
+            new = cube_ref + self._centre(cur) - self._centre(ref)[:, None]
         else:
             u = self.direction.to(pred) / self.direction.norm()
             along = ((self._centre(cur) - self._centre(ref)[:, None]) @ u).clamp(min=0)
@@ -100,6 +101,58 @@ class Relation:
         out = seq.clone()
         out[:, n_hist + f0:n_hist + f0 + len(self.frames), self.cube] = new
         return ((out - mean) / std)[:, n_hist:]
+
+
+class KeepShape:
+    """Let an agent's points move only together: each keeps its offset from their centroid in the
+    last history frame, so a moving gripper or hand cannot open, close or turn on its own.
+
+    ``dims``: the agent's point dims (3 points x ``d``); ``mean``/``std`` undo the state normalisation,
+    since a rigid shift in metres is not one in the per-dim normalised space.
+    """
+
+    def __init__(self, dims: slice, mean, std, d: int = 2):
+        self.dims, self.d = dims, d
+        self.mean = torch.as_tensor(mean, dtype=torch.float32)[dims]
+        self.std = torch.as_tensor(std, dtype=torch.float32)[dims]
+
+    def project(self, pred: torch.Tensor, hist: torch.Tensor) -> torch.Tensor:
+        m, s = self.mean.to(pred), self.std.to(pred)
+        B, H = pred.shape[:2]
+        ref = (hist[:, -1, self.dims].to(pred) * s + m).view(B, 1, 3, self.d)
+        cur = (pred[..., self.dims] * s + m).view(B, H, 3, self.d)
+        new = cur.mean(-2, keepdim=True) + ref - ref.mean(-2, keepdim=True)
+        out = pred.clone()
+        out[..., self.dims] = (new.reshape(B, H, 3 * self.d) - m) / s
+        return out
+
+
+class ImageHold:
+    """Fix image tokens to ``value`` while a chunk denoises: the image counterpart of HoldDims.
+
+    ``mask`` (B, N) bool, or one per future frame (B, H, N); ``value`` (B, N, D) or
+    (B, H, N, D), in the model's token space. The clean estimate of the masked tokens
+    is overwritten for the first ``n_steps`` denoising steps (rows of the schedule;
+    all if None). Held to the end, the tokens land on ``value``; released early, they
+    keep its layout and the model fills in the detail.
+    """
+
+    def __init__(self, mask: torch.Tensor, value: torch.Tensor, n_steps: Optional[int] = None):
+        self.mask = mask if mask.dim() == 3 else mask[:, None]
+        self.value = value if value.dim() == 4 else value[:, None]
+        self.n_steps = n_steps
+
+    def project(self, pred: torch.Tensor, step: int) -> torch.Tensor:
+        """pred (B, H, N, D) clean-image estimate at denoising step ``step`` -> projected pred."""
+        if self.n_steps is not None and step >= self.n_steps:
+            return pred
+        return torch.where(self.mask[..., None].to(pred.device), self.value.to(pred), pred)
+
+
+def apply_image_constraints(pred: torch.Tensor, step: int, constraints) -> torch.Tensor:
+    for c in constraints:
+        pred = c.project(pred, step)
+    return pred
 
 
 def apply_constraints(pred: torch.Tensor, hist: torch.Tensor, constraints) -> torch.Tensor:

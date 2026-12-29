@@ -8,7 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange, reduce
 
-from .constraints import apply_constraints
+from .constraints import apply_constraints, apply_image_constraints
 from .decoders import ImgDecoder
 from .nets import BlockCausalDynamics, MLP
 from ..utils.tools import EMA
@@ -726,10 +726,8 @@ class FlowWM(nn.Module):
             sk_embed = torch.where(skel_on.view(-1, 1, 1), sk_embed, null)
         return act_embed + sk_embed
 
-    def add_skel_map(self, obs_embed, skel, skel_on=None):
-        """Add the skeleton map to the first camera's patch tokens; obs_embed (B, T, N, D), skel (B, T, S)."""
-        if not self._skel_map or skel is None:
-            return obs_embed
+    def _skel_gauss(self, skel):
+        """skel (B, T, S) normalised -> each point's / segment's Gaussian on each patch's sub-grid (B, T, P, sub, ch)."""
         n_pt = self.skel_map_H.shape[0]
         xy = skel[..., :2 * n_pt].float().unflatten(-1, (n_pt, 2))
         h = torch.einsum('pij,btpj->btpi', self.skel_map_H, torch.cat([xy, torch.ones_like(xy[..., :1])], -1))
@@ -742,7 +740,17 @@ class FlowWM(nn.Module):
             ab = b - a
             s = (((c - a) * ab).sum(-1) / (ab * ab).sum(-1).clamp(min=1e-6)).clamp(0, 1)
             d2 = torch.cat([d2, ((c - a - s[..., None] * ab) ** 2).sum(-1)], -1)
-        g = torch.exp(-d2 / (2 * self._skel_map_sigma ** 2))
+        return torch.exp(-d2 / (2 * self._skel_map_sigma ** 2))
+
+    def skel_proximity(self, skel):
+        """skel (B, T, S) -> (B, T, P) in [0, 1]: how close each patch comes to a point or a segment."""
+        return self._skel_gauss(skel).flatten(-2).amax(-1)
+
+    def add_skel_map(self, obs_embed, skel, skel_on=None):
+        """Add the skeleton map to the first camera's patch tokens; obs_embed (B, T, N, D), skel (B, T, S)."""
+        if not self._skel_map or skel is None:
+            return obs_embed
+        g = self._skel_gauss(skel)
         emb = self.inp_prj['skel_map'](g.flatten(-2).to(obs_embed.dtype))              # (B, T, P, D)
         if skel_on is not None:
             emb = emb * skel_on.view(-1, 1, 1, 1).to(emb.dtype)
@@ -1057,6 +1065,8 @@ class WEAVER(nn.Module):
         # Frozen state probe on the clean-frame estimate vs the skeleton asked for (stage 2).
         self._probe_path = _cfg_get(config, 'state_probe', None)
         self._probe_loss_scale = float(_nested_cfg_get(_cfg_get(config, 'loss_scale', None), 'probe', 0.0))
+        # B5-b: image loss weight 1 + region * (patch's closeness to the skeleton); 0 = the plain mean.
+        self._region_loss_scale = float(_nested_cfg_get(_cfg_get(config, 'loss_scale', None), 'region', 0.0))
         self._probe = None
         self._probe_target = str(_cfg_get(config, 'probe_target', 'skel'))   # 'skel' or 'real'
         if self._skel_cond and self._state_lead:
@@ -1405,6 +1415,14 @@ class WEAVER(nn.Module):
         x1_hat = apply_constraints(xt_future + one_minus_t * pred_future, hist, constraints)
         return (x1_hat - xt_future) / one_minus_t
 
+    def _constrain_images(self, pred_future, xt_future, t_future, step, constraints):
+        """``_constrain_states`` for image tokens: pred / xt (B, H, N, D), t (B, H)."""
+        if self._flow_loss.startswith('x-pred'):
+            return apply_image_constraints(pred_future, step, constraints)
+        one_minus_t = (1 - t_future[:, :, None, None]).clamp(min=1e-2)
+        x1_hat = apply_image_constraints(xt_future + one_minus_t * pred_future, step, constraints)
+        return (x1_hat - xt_future) / one_minus_t
+
     def _state_euler(self, xt_future, pred_future, t_future, dt_row, active):
         """One Euler step of the future states on the state's own schedule."""
         horizon = xt_future.shape[1]
@@ -1428,12 +1446,16 @@ class WEAVER(nn.Module):
         skel: Optional[torch.Tensor] = None,
         two_pass: bool = True,
         state_constraints=None,
+        image_constraints=None,
     ):
         """KV-cache eval variant of generate_latent_rollouts.
 
         The prefix is memory + history frames. It is clean/fixed for all denoising
         steps in a chunk, so temporal K/V for that prefix can be cached after the
         first model call and reused for future-only reads.
+
+        ``image_constraints`` (``weaver.wm.constraints.ImageHold``) act on every image key's
+        clean estimate before each Euler step.
         """
         if self.training or self.wm.training:
             raise ValueError("KV-cache generation requires model.eval()")
@@ -1484,6 +1506,9 @@ class WEAVER(nn.Module):
                 )
                 for key in x_pred:
                     pred_future = x_pred[key][:, n_hist:] if mode == 'write' else x_pred[key]
+                    if image_constraints and key in self._img_keys:
+                        pred_future = self._constrain_images(pred_future, xt[key][:, n_hist:], t[:, n_hist:],
+                                                             step, image_constraints)
                     euler_step(key, pred_future, t[:, n_hist:], dt)
                 t[:, n_hist:] += dt
             return xt
@@ -1529,6 +1554,9 @@ class WEAVER(nn.Module):
                         state_schedule[m + 1] - state_schedule[m], st_active)
                     continue
                 if key in self._img_keys:
+                    if image_constraints:
+                        pred_future = self._constrain_images(pred_future, xt[key][:, n_hist:], t_future,
+                                                             m, image_constraints)
                     dt = dt_row.view(1, horizon, 1, 1)
                     mask = active.view(1, horizon, 1, 1).float()
                 else:
@@ -2465,6 +2493,12 @@ class WEAVER(nn.Module):
                 continue
 
             loss = loss[:, self._n_history:].mean(dim=-1)
+            if (self._region_loss_scale > 0 and key == self._img_keys[0] and skel is not None
+                    and getattr(self.wm, '_skel_map', False)):
+                with torch.no_grad():
+                    w = 1 + self._region_loss_scale * self.wm.skel_proximity(skel[:, self._n_history:]).to(loss.dtype)
+                losses[f'flow/{key}'] = (loss * w).sum() / w.sum()
+                continue
             losses[f'flow/{key}'] = loss.mean()
 
         # Add Temporal consistency loss

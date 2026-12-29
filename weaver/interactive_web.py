@@ -62,11 +62,16 @@ PAGE = """<!doctype html><meta charset=utf-8>
 <script>
 const held = new Set();
 const send = () => fetch('/keys', {method:'POST', body: JSON.stringify([...held])});
+// By place on the keyboard: with a Korean input source or Caps Lock on, e.key is not the letter.
+const keyOf = e => { const m = /^(?:Key|Digit)(.)$/.exec(e.code);
+  return m ? m[1].toLowerCase() : ({BracketLeft: '[', BracketRight: ']', Comma: ',', Period: '.'})[e.code] || e.key; };
 addEventListener('keydown', e => {
+  if (e.metaKey || e.ctrlKey) return;
   if (e.key === 'Tab' || e.key.startsWith('Page') || e.key.startsWith('Arrow')) e.preventDefault();
-  if (!held.has(e.key)) { held.add(e.key); send(); }
+  const k = keyOf(e);
+  if (!held.has(k)) { held.add(k); send(); }
 });
-addEventListener('keyup', e => { if (held.delete(e.key)) send(); });
+addEventListener('keyup', e => { if (held.delete(keyOf(e))) send(); });
 addEventListener('blur', () => { held.clear(); send(); });
 const cmd = a => fetch('/cmd', {method:'POST', body: a});
 setInterval(async () => {
@@ -81,6 +86,9 @@ setInterval(async () => {
 
 class Demo:
     """Runs the rollout in its own thread and publishes JPEG frames."""
+
+    page = PAGE
+    native = False      # True: stream frames unscaled, the browser enlarges them
 
     def __init__(self, model, img_keys, cfg, norm, obs, seed_actions, traj_id,
                  fps: float, scale: int, record_dir: Path, cam: int = 0):
@@ -122,7 +130,10 @@ class Demo:
                 self.record_dir.mkdir(parents=True, exist_ok=True)
                 out = self.record_dir / f"dream_{self.traj_id}_{int(time.time())}.mp4"
                 import imageio
-                imageio.mimwrite(out, np.stack(self.recording), fps=self.fps)
+                # same encoder settings as tools/hri_common.write_video
+                imageio.mimwrite(out, np.stack(self.recording), fps=self.fps,
+                                 codec="libx264", quality=None, pixelformat="yuv420p",
+                                 macro_block_size=1, ffmpeg_params=["-crf", "16"])
                 self.status = f"wrote {out.name} ({len(self.recording)} frames)"
                 self.recording = []
 
@@ -155,10 +166,10 @@ class Demo:
         if self.is_recording:
             self.recording.append(img)
         bgr = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-        if self.scale != 1:
+        if self.scale != 1 and not self.native:
             bgr = cv2.resize(bgr, (bgr.shape[1] * self.scale, bgr.shape[0] * self.scale),
-                             interpolation=cv2.INTER_NEAREST)
-        ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                             interpolation=cv2.INTER_LANCZOS4)
+        ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 90 if self.native else 95])
         if ok:
             self.jpeg = buf.tobytes()
             self.frame_event.set()
@@ -216,8 +227,8 @@ def make_handler(demo: Demo):
         def do_GET(self):
             if self.path == "/":
                 h, w = demo.cfg.dataset.image_size
-                page = PAGE.replace("__W__", str(w * demo.scale)) \
-                           .replace("__H__", str(h * demo.scale))
+                page = demo.page.replace("__W__", str(w * demo.scale)) \
+                                .replace("__H__", str(h * demo.scale))
                 self._send(page.encode())
             elif self.path == "/state":
                 self._send(json.dumps({"hud": demo.hud, "status": demo.status,

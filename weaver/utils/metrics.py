@@ -184,21 +184,25 @@ def compute_fvd(real_videos, fake_videos, batch_size=16, device='cuda'):
 
 
 @torch.no_grad()
-def compute_lpips_streaming(gt_views_dir, pred_views_dir, traj_dirs, cam_name, start_frame=0, num_frames=None,
-                            batch_size=64, device='cuda', impl='lpips'):
-    """LPIPS (VGG) computed streaming, one video at a time."""
+def lpips_model(impl='lpips', device='cuda'):
+    """LPIPS (VGG) network; takes (N, 3, H, W) images in [-1, 1], returns per-image scores."""
     if impl == 'lpips':
         import lpips
-        lpips_fn = lpips.LPIPS(net='vgg').to(device).eval()
-    elif impl == 'torchmetrics':
+        return lpips.LPIPS(net='vgg').to(device).eval()
+    if impl == 'torchmetrics':
         from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
-        lpips_fn = LearnedPerceptualImagePatchSimilarity(
+        return LearnedPerceptualImagePatchSimilarity(
             net_type='vgg',
             reduction='none',
             normalize=False,
         ).to(device).eval()
-    else:
-        raise ValueError(f"Unknown LPIPS implementation: {impl}")
+    raise ValueError(f"Unknown LPIPS implementation: {impl}")
+
+
+def compute_lpips_streaming(gt_views_dir, pred_views_dir, traj_dirs, cam_name, start_frame=0, num_frames=None,
+                            batch_size=64, device='cuda', impl='lpips'):
+    """LPIPS (VGG) computed streaming, one video at a time."""
+    lpips_fn = lpips_model(impl, device)
 
     sf = start_frame
     ef = sf + num_frames if num_frames else None

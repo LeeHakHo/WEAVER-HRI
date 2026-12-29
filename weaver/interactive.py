@@ -222,8 +222,8 @@ class Normaliser:
 
 
 def load_seed_clip(cfg, img_keys, traj_index: int, n_seed: int, device: str,
-                   split: str = "val"):
-    """Real latents / states / actions for the first ``n_seed`` frames of a clip from ``split``."""
+                   split: str = "val", start: int = 0):
+    """Real latents / states / actions for ``n_seed`` frames of a clip from ``split``, from frame ``start``."""
     encoder_type = "sd3" if "stable-diffusion-3" in cfg.im_encoder.name else "svd"
     dataset = PrecomputedDroid(
         root=cfg.dataset.path, split=split, horizon=cfg.horizon, img_keys=img_keys,
@@ -237,17 +237,18 @@ def load_seed_clip(cfg, img_keys, traj_index: int, n_seed: int, device: str,
     ti = dataset.valid_trajectories[traj_index % len(dataset.valid_trajectories)]
     traj = dataset.trajectories[ti]
     traj.load()
-    n_seed = min(n_seed, len(traj), len(dataset._states[ti]))
+    n_seed = min(n_seed, len(traj) - start, len(dataset._states[ti]) - start)
+    seg = slice(start, start + n_seed)
 
     obs = {
         f"{k}_features": torch.from_numpy(
-            np.ascontiguousarray(traj.latents[k][:n_seed])
+            np.ascontiguousarray(traj.latents[k][seg])
         ).float().unsqueeze(0).to(device)
         for k in img_keys
     }
     nd = dataset.norm_dict if dataset.normalize else None
-    states = dataset._states[ti][:n_seed].clone()
-    actions = dataset._actions[ti][:n_seed].clone()
+    states = dataset._states[ti][seg].clone()
+    actions = dataset._actions[ti][seg].clone()
     if nd:
         states = (states - nd["states"]["mean"]) / nd["states"]["std"]
         actions = (actions - nd["actions"]["mean"]) / nd["actions"]["std"]
@@ -396,7 +397,10 @@ def main() -> None:
                         n_prev = len(list(args.record_dir.glob("*.mp4")))
                         out = args.record_dir / f"dream_{traj_id}_{n_prev}.mp4"
                         import imageio
-                        imageio.mimwrite(out, np.stack(recording), fps=args.fps)
+                        # same encoder settings as tools/hri_common.write_video
+                        imageio.mimwrite(out, np.stack(recording), fps=args.fps,
+                                         codec="libx264", quality=None, pixelformat="yuv420p",
+                                         macro_block_size=1, ffmpeg_params=["-crf", "16"])
                         print(f"wrote {out} ({len(recording)} frames)")
                         recording = []
 

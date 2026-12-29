@@ -30,6 +30,8 @@ demos/**
 /data/
 /checkpoints/
 /runs/
+/results/
+/reports/
 .venv*/
 *.bak
 

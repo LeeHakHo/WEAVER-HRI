@@ -83,9 +83,10 @@ class StreamingRollout:
     # -- internals -----------------------------------------------------------
 
     def _buf(self, abs_positions) -> list[int]:
-        """Clamp absolute frame positions into buffer indices (frame 0 for negatives)."""
-        hi = self.capacity - 1
-        return [self.buf_offset + max(0, min(int(p), hi)) for p in abs_positions]
+        """Absolute frame positions -> buffer indices (frame 0 for negatives). The buffer is a ring:
+        past ``capacity`` frames the oldest slots are reused, which a step never reads again
+        (it looks back ``n_memory * t_memory`` frames at most)."""
+        return [self.buf_offset + max(0, int(p)) % self.capacity for p in abs_positions]
 
     def _memory_tokens(self) -> Optional[torch.Tensor]:
         if self.n_memory == 0:
@@ -120,7 +121,9 @@ class StreamingRollout:
         n_new = step_actions.shape[1]
         if n_new != self.bootstrap:
             raise ValueError(f"expected {self.bootstrap} actions, got {n_new}")
-        if self.head + self.bootstrap >= self.capacity:
+        # Wrapping needs room for the memory span, the history, this chunk and a rewound one.
+        if (self.head + self.bootstrap >= self.capacity
+                and self.capacity < self.buf_offset + self.n_hist + 2 * self.horizon):
             raise RuntimeError("rollout exceeded the buffer capacity; re-seed or enlarge it")
 
         # Store the incoming actions at head-1 .. head+bootstrap-2.
