@@ -297,3 +297,33 @@ def smooth_savgol(x: np.ndarray, window: int = 9, poly: int = 2) -> np.ndarray:
         return np.asarray(x, dtype=np.float64)
     return savgol_filter(np.asarray(x, dtype=np.float64), window, poly, axis=0)
 
+
+
+# --- video output -------------------------------------------------------------
+
+def write_video(path: str | Path, frames, fps: float = 5, scale: float = 1,
+                png_dir: str | Path | None = None) -> None:
+    """RGB uint8 frames (H, W, 3) -> H.264 mp4 (crf 16, yuv420p), Lanczos-upscaled by ``scale``.
+
+    Text and panels belong on frames that are already at output size, so callers
+    that draw them upscale first and pass ``scale=1``. ``png_dir`` also keeps each
+    frame as written, as a lossless PNG. An odd width or height gets one edge
+    pixel of padding, because yuv420p needs even sizes.
+    """
+    import cv2
+    import imageio
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if png_dir is not None:
+        Path(png_dir).mkdir(parents=True, exist_ok=True)
+    with imageio.get_writer(path, fps=fps, codec="libx264", quality=None, pixelformat="yuv420p",
+                            macro_block_size=1, ffmpeg_params=["-crf", "16"]) as w:
+        for i, f in enumerate(frames):
+            f = np.asarray(f)
+            if scale != 1:
+                f = cv2.resize(f, (round(f.shape[1] * scale), round(f.shape[0] * scale)),
+                               interpolation=cv2.INTER_LANCZOS4)
+            if png_dir is not None:
+                cv2.imwrite(str(Path(png_dir) / f"{i:05d}.png"), cv2.cvtColor(f, cv2.COLOR_RGB2BGR))
+            w.append_data(np.pad(f, ((0, f.shape[0] % 2), (0, f.shape[1] % 2), (0, 0)), mode="edge"))

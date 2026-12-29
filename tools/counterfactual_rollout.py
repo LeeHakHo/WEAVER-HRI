@@ -30,7 +30,7 @@ from weaver.interactive import Normaliser, load_seed_clip  # noqa: E402
 from weaver.wm.streaming import StreamingRollout  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hri_common import HAND_SLICE, ROBOT_SLICE  # noqa: E402
+from hri_common import HAND_SLICE, ROBOT_SLICE, write_video  # noqa: E402
 
 # Each variant sets a mode per agent: the recorded action, hold still, or the recorded
 # action permuted in time (shuffled per agent).
@@ -194,8 +194,7 @@ def main() -> None:
     grid = np.concatenate(pairs, axis=1)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    import imageio
-    imageio.mimwrite(args.out, grid, fps=5)
+    write_video(args.out, grid, fps=5)
     print(f"wrote {args.out}  ({T} frames, {grid.shape[2]}x{grid.shape[1]})")
 
 

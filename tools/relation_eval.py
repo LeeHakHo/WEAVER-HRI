@@ -26,32 +26,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from weaver.datasets.droid import PrecomputedDroid          # noqa: E402
 from weaver.finetune_utils import load_finetuned          # noqa: E402
 from weaver.generate_views import build_model, load_eval_config  # noqa: E402
+from weaver.hri_layout import Layout                       # noqa: E402
+from weaver.wm.agent_rules import (FREE_DIST, GRASP_OPEN, IN_GRIP, contact_rule, cube_rule,  # noqa: E402
+                                    grip_rule, push_rule, tri_dist)
 from weaver.wm.constraints import Relation                 # noqa: E402
 from weaver.wm.streaming import StreamingRollout           # noqa: E402
 
 MIN_SPEED = 0.005      # m/frame, cube moving
 MATCH = 0.5            # |v_cube - v_agent| < MATCH * |v_cube|
 MIN_LEN = 4            # frames
-GRASP_OPEN = 0.06      # m
 AGENTS = {"robot": 0, "hand": 3}
-FREE_DIST = 0.05       # m, nothing this close to the cube
 
 
 def pt(s, i):
     return s[:, 2 * i:2 * i + 2]
-
-
-def tri_dist(p, o, a, b):
-    def seg(p, a, b):
-        ab = b - a
-        t = np.clip(np.sum((p - a) * ab, 1) / np.maximum(np.sum(ab * ab, 1), 1e-12), 0, 1)
-        return np.linalg.norm(p - (a + t[:, None] * ab), axis=1)
-
-    def cross(u, v):
-        return u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]
-    s1, s2, s3 = cross(a - o, p - o), cross(b - a, p - a), cross(o - b, p - b)
-    inside = ((s1 >= 0) & (s2 >= 0) & (s3 >= 0)) | ((s1 <= 0) & (s2 <= 0) & (s3 <= 0))
-    return np.where(inside, 0.0, np.minimum.reduce([seg(p, o, a), seg(p, a, b), seg(p, b, o)]))
 
 
 def find_events(S, hv, ov):
@@ -80,7 +68,7 @@ def find_events(S, hv, ov):
         if u - t + 1 >= MIN_LEN:
             ag, p0 = lab[t], AGENTS[lab[t]]
             seg = slice(t, u + 2)
-            inside = tri_dist(c[seg], pt(S, p0)[seg], pt(S, p0 + 1)[seg], pt(S, p0 + 2)[seg]) < 0.01
+            inside = tri_dist(c[seg], pt(S, p0)[seg], pt(S, p0 + 1)[seg], pt(S, p0 + 2)[seg]) < IN_GRIP
             opening = S[seg, 14 if ag == "robot" else 15]
             kind = "grasped" if np.median(inside) > 0.5 and np.median(opening) < GRASP_OPEN else "pushed"
             d = c[u + 1] - c[t]
@@ -115,9 +103,15 @@ def main() -> None:
     ap.add_argument("--max-len", type=int, default=24, help="frames scored after the seed")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--modes", nargs="+", default=["plain", "oracle"], choices=["plain", "oracle", "oracle_rel", "claude"],
+    ap.add_argument("--modes", nargs="+", default=["plain", "oracle"],
+                    choices=["plain", "oracle", "oracle_rel", "claude", "rule", "post", "grip", "push"],
                     help="oracle_rel: oracle, then the cube held after the event until it moves again; "
-                         "claude: verify each chunk with Claude and regenerate it under the relations it names")
+                         "claude: verify each chunk with Claude and regenerate it under the relations it names; "
+                         "rule: agent_rules.cube_rule on each chunk's recorded (commanded) actions; "
+                         "post: rule, then agent_rules.contact_rule on the generated chunk, redrawn once if it fires; "
+                         "grip: rule, else agent_rules.grip_rule (robot grasp from the commanded opening); "
+                         "push: grip, else agent_rules.push_rule (the hand moves the cube, from the commanded hand path)")
+    ap.add_argument("--overrides", nargs="*", default=[], help="config overrides, e.g. dataset.path=...")
     ap.add_argument("--no-latch", action="store_true",
                     help="claude: don't hold the cube after a fix until Claude names the next relation")
     ap.add_argument("--decoder", default=None, help="skeleton decoder, renders the frames Claude sees")
@@ -129,15 +123,23 @@ def main() -> None:
     ap.add_argument("--limit", type=int, default=None, help="stop after this many events")
     ap.add_argument("--traj", type=int, nargs="*", default=None, help="only these trajectory ids")
     ap.add_argument("--video", default=None, help="claude: write recorded | plain | fixed clips here")
+    ap.add_argument("--s2", default=None,
+                    help="stage-2 checkpoint dir: stage 2 draws the image history instead of the recorded frames, "
+                         "and the cube is also scored in the drawn frames (px from the recorded frame's cube)")
+    ap.add_argument("--s2-name", default="checkpoint.pt")
+    ap.add_argument("--s2-overrides", nargs="*", default=[], help="stage-2 config overrides")
     ap.add_argument("--free", action="store_true",
                     help="score windows where nothing touches the cube instead of pushes and grasps; "
                          "the oracle there is 'released', the truth the window's median cube")
     args = ap.parse_args()
     if "claude" in args.modes and not args.decoder:
         raise SystemExit("--modes claude needs --decoder")
+    if args.s2 and "claude" in args.modes:
+        raise SystemExit("--s2 does not support --modes claude")
     dev = args.device
 
-    cfg = load_eval_config(args.checkpoint, [f"model.val_steps={args.val_steps}"])
+    cfg = load_eval_config(args.checkpoint, list(args.overrides) + [f"model.val_steps={args.val_steps}"])
+    L = Layout.load(cfg.dataset.path)
     model, img_keys = build_model(cfg, dev)
     load_finetuned(model, args.checkpoint, cfg, checkpoint_name=args.checkpoint_name, device=dev)
     model.eval()
@@ -158,6 +160,17 @@ def main() -> None:
     sm, ss = torch.from_numpy(s_mean).to(dev), torch.from_numpy(s_std).to(dev)
     n_seed = max(cfg.n_history, cfg.n_memory_frames * cfg.t_memory + 1)
     tt = lambda x: torch.from_numpy(np.ascontiguousarray(x)).float().unsqueeze(0).to(dev)  # noqa: E731
+
+    s2 = None
+    if args.s2:
+        from quality_metrics import colour_mask
+        from stage2_weaver import load_stage2, stage2_chunk
+        s2, _ = load_stage2(args.s2, model, args.s2_name,
+                            list(args.s2_overrides) + [f"model.val_steps={args.val_steps}"], dev)
+
+        def cube_xy(img):
+            m = colour_mask(img, "cube")
+            return np.argwhere(m).mean(0) if m.sum() > 20 else np.full(2, np.nan)
 
     dec = verifier = pj = log = None
     if args.decoder and ("claude" in args.modes or args.video):
@@ -189,10 +202,10 @@ def main() -> None:
                   tt((A[lo:t0 + 1] - a_mean) / a_std))
         b = roll.bootstrap
         n_roll = -(-n // b) * b
-        fut = A[t0:t0 + n_roll]
-        fut = np.concatenate([fut, np.repeat(fut[-1:], n_roll - len(fut), 0)])
-        fut = tt((fut - a_mean) / a_std)
-        pred, clip = [], []
+        fut_m = A[t0:t0 + n_roll]
+        fut_m = np.concatenate([fut_m, np.repeat(fut_m[-1:], n_roll - len(fut_m), 0)])
+        fut = tt((fut_m - a_mean) / a_std)
+        pred, clip, gen_rgb = [], [], []
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
             if mode == "claude":
                 lz = torch.from_numpy(np.ascontiguousarray(lat[t0 - 1:t0 + 1])).float().to(dev)
@@ -208,7 +221,7 @@ def main() -> None:
                 hold_end = r1 + (moving[0] if len(moving) else n_roll - 1 - r1)
                 if hold_end > r1:
                     segs.append(("released", None, r1 + 1, hold_end))
-            latched = False
+            latched, held = False, None
             for i in range(0, n_roll, b):
                 cons = []
                 for k_, a_, f0, f1 in segs:
@@ -218,10 +231,27 @@ def main() -> None:
                                              direction=direction if k_ == "pushed" else None))
                 if latched:
                     cons = [Relation("released", None, range(roll.horizon), sm, ss)]
+                if mode in ("rule", "post", "grip", "push"):
+                    last = roll.frame_buffer["states"][0, roll._buf([roll.head - 1])[0]].float().cpu().numpy()
+                    cons = cube_rule(last * s_std + s_mean, fut_m[i:i + b, :L.n_pose], L, sm, ss, roll.horizon)
+                    if mode in ("grip", "push") and not cons:
+                        cons = grip_rule(last * s_std + s_mean, fut_m[i:i + b], L, sm, ss, roll.horizon)
+                    if mode == "push" and not cons:
+                        cons = push_rule(last * s_std + s_mean, fut_m[i:i + b], L, sm, ss, roll.horizon)
+                    print(f"  rule chunk {i // b}: {cons[0].kind + ' ' + (cons[0].agent or '') if cons else '-'}", flush=True)
                 cons = cons or None
                 anchor = roll.head - 1
                 roll.step(fut[:, i:i + b], state_constraints=cons)
                 rel = list(range(roll.head - b, roll.head))
+                if mode == "post" and not cons:
+                    gen = roll.frame_buffer["states"][0, roll._buf(rel)].float().cpu().numpy() * s_std + s_mean
+                    fix = contact_rule(last * s_std + s_mean, gen, L, sm, ss, roll.horizon, held=held)
+                    held = fix[0].agent if fix and fix[0].kind == "grasped" else None
+                    print(f"  post chunk {i // b}: " + (f"{fix[0].kind} {fix[0].agent} from {fix[0].frames[0]}"
+                                                        if fix else "-"), flush=True)
+                    if fix:
+                        roll.rewind()
+                        roll.step(fut[:, i:i + b], state_constraints=fix)
                 def render(restore=()):
                     new_s = roll.frame_buffer["states"][0, roll._buf(rel)].float()
                     anc = to_tokens(((torch.from_numpy(np.ascontiguousarray(lat[lo + anchor])).float().to(dev)
@@ -264,11 +294,17 @@ def main() -> None:
                         note = "; ".join([f"{f.relation} {f.agent} {f.direction} f{f.start_frame}-{f.end_frame}"
                                           for f in verdict.fixes] + [f"smeared {e}" for e in smeared]) or "ok"
                         clip.append((first, frames, note))
-                z = torch.from_numpy(np.ascontiguousarray(
-                    lat[[min(lo + r, len(lat) - 1) for r in rel]])).float().to(dev)
                 new_s = roll.frame_buffer["states"][:, roll._buf(rel)].float()
-                roll.frame_buffer[key][:, roll._buf(rel)] = model.encode_obs(
-                    {f"{key}_features": z[None], "states": new_s})[key].to(roll.frame_buffer[key].dtype)
+                if s2 is not None:                       # stage 2 draws the history, as in a real rollout
+                    new = stage2_chunk(roll, s2, anchor + 1)
+                    with torch.no_grad():
+                        img = s2.decode_obs({key: new[key], "states": new_s}, chunk_size=16)[key][0].float()
+                    gen_rgb += [(x.clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8) for x in img]
+                else:
+                    z = torch.from_numpy(np.ascontiguousarray(
+                        lat[[min(lo + r, len(lat) - 1) for r in rel]])).float().to(dev)
+                    roll.frame_buffer[key][:, roll._buf(rel)] = model.encode_obs(
+                        {f"{key}_features": z[None], "states": new_s})[key].to(roll.frame_buffer[key].dtype)
                 pred.append(new_s[0].cpu().numpy() * s_std + s_mean)
         if clip:
             write_clip(clip, lat[t0 + 1:t0 + 1 + n], S[t0 + 1:t0 + 1 + n], traj_id, e0, mode)
@@ -279,8 +315,15 @@ def main() -> None:
         err = lambda j: np.linalg.norm(pt(P, j) - pt(R, j), axis=1) * 100  # noqa: E731
         ev = slice(args.lead, r1 + 1)
         after = err(6)[r1 + 1:]
+        px = np.nan
+        if gen_rgb:                                  # the drawn cube against the recorded frame's, event frames
+            with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                rec = rgb(torch.from_numpy(np.ascontiguousarray(lat[t0 + 1:t0 + 1 + n])).float().to(dev),
+                          torch.from_numpy((S[t0 + 1:t0 + 1 + n] - s_mean) / s_std).float().to(dev))
+            d = [np.linalg.norm(cube_xy(g) - cube_xy(r)) for g, r in zip(gen_rgb[:n], rec)]
+            px = np.nanmean(d[ev]) if np.isfinite(d[ev]).any() else np.nan
         return (err(6)[ev].mean(), err(6)[r1], err(6)[-1], after.mean() if len(after) else np.nan,
-                np.mean([err(j)[ev].mean() for j in range(AGENTS[ag], AGENTS[ag] + 3)]) if ag else np.nan)
+                np.mean([err(j)[ev].mean() for j in range(AGENTS[ag], AGENTS[ag] + 3)]) if ag else np.nan, px)
 
     def write_clip(clip, lat_rec, s_rec, traj_id, e0, mode):
         """claude: recorded | first render | after Claude's fixes, with each chunk's verdict;
@@ -347,7 +390,8 @@ def main() -> None:
                    for m in args.modes}
             rows.append((traj.traj_id, ag, kind, e0, e1, res))
             print(f"{traj.traj_id} {ag or '-':5s} {kind:7s} frames {e0}-{e1}: " + "  ".join(
-                f"{m} cube {v[0]:5.2f}/{v[1]:5.2f}/{v[2]:5.2f}/{v[3]:5.2f} agent {v[4]:4.2f}" for m, v in res.items())
+                f"{m} cube {v[0]:5.2f}/{v[1]:5.2f}/{v[2]:5.2f}/{v[3]:5.2f} agent {v[4]:4.2f} drawn cube {v[5]:4.1f} px"
+                for m, v in res.items())
                 + "  (cm: during / at release / window end / after release)", flush=True)
 
     print()
@@ -360,7 +404,7 @@ def main() -> None:
             V = np.array([x[5][m] for x in sel])
             print(f"{kind:7s} n={len(sel):3d} {m:9s} cube during {V[:, 0].mean():5.2f}  at release {V[:, 1].mean():5.2f}  "
                   f"window end {V[:, 2].mean():5.2f}  after release {np.nanmean(V[:, 3]):5.2f}  "
-                  f"agent {np.nanmean(V[:, 4]):4.2f} cm")
+                  f"agent {np.nanmean(V[:, 4]):4.2f} cm  drawn cube during {np.nanmean(V[:, 5]):4.1f} px")
     if verifier is not None:
         print(f"claude tokens: {verifier.usage}")
 

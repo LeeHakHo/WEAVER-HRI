@@ -23,8 +23,10 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hri_common import write_video                               # noqa: E402
+from quality_metrics import colour_mask                          # noqa: E402
 from region_mask import Projector                                # noqa: E402
-from stage2_weaver import load_stage2, stage2_chunk              # noqa: E402
+from stage2_weaver import best_of_n, load_stage2, restore_hold, stage2_chunk  # noqa: E402
 from weaver.datasets.droid import PrecomputedDroid               # noqa: E402
 from weaver.finetune_utils import load_finetuned                 # noqa: E402
 from weaver.generate_views import build_model, load_eval_config  # noqa: E402
@@ -33,17 +35,6 @@ from weaver.wm.streaming import StreamingRollout                 # noqa: E402
 ENTITIES = ("robot", "hand", "cube")
 NEAR = {"robot": 40, "hand": 40, "cube": 25}     # px around the recorded points scored
 SPANS = [(0, 10), (10, 20), (20, 40)]
-
-
-def colour_mask(rgb, e):
-    """Masks relative to brightness: decoded frames are dim (table ~120), so fixed thresholds miss."""
-    r, g, b = (rgb[..., i].astype(int) for i in range(3))
-    cube = (r > 40) & (g < 0.25 * r) & (b < 0.3 * r)
-    if e == "cube":
-        return cube
-    if e == "robot":
-        return np.maximum(np.maximum(r, g), b) < 40
-    return (r > 35) & (g > 0.3 * r) & (g < 0.8 * r) & (b < g) & ~cube
 
 
 def near_mask(pj, state, e):
@@ -81,11 +72,20 @@ def main() -> None:
     ap.add_argument("--val-steps", type=int, default=16)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, default=Path("data/viz/s2_eval"))
+    ap.add_argument("--save-frames", type=Path, default=None,
+                    help="also write each clip's stage-2 RGB frames to <dir>/<run>/<clip>.npz (tools/quality_diag.py)")
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--restore-steps", type=int, default=0,
+                    help="B3-d: hold each chunk's entities at the last seed frame's look (appearance.Restorer) "
+                         "for this many denoising steps; 0 = off")
+    ap.add_argument("--best-of", type=int, default=1,
+                    help="B3-c: draw each stage-2 chunk this many times, keep the best by stage2_weaver.chunk_scores")
+    ap.add_argument("--overrides", nargs="*", default=[], help="stage-1 config overrides, e.g. dataset.path=...")
+    ap.add_argument("--s2-overrides", nargs="*", default=[], help="stage-2 config overrides, e.g. model.skel_map=...")
     args = ap.parse_args()
     dev = args.device
 
-    cfg = load_eval_config(args.checkpoint, [f"model.val_steps={args.val_steps}"])
+    cfg = load_eval_config(args.checkpoint, list(args.overrides) + [f"model.val_steps={args.val_steps}"])
     model, img_keys = build_model(cfg, dev)
     load_finetuned(model, args.checkpoint, cfg, checkpoint_name=args.checkpoint_name, device=dev)
     model.eval()
@@ -132,7 +132,7 @@ def main() -> None:
     results = {}
     for spec in args.s2:
         d, name = spec.split(":")
-        s2, _ = load_stage2(d, model, name, [f"model.val_steps={args.val_steps}"], dev)
+        s2, _ = load_stage2(d, model, name, list(args.s2_overrides) + [f"model.val_steps={args.val_steps}"], dev)
         label = f"{Path(d).parts[-3]}:{name}"
         per = {k: [] for k in ("mse",) + ENTITIES + ("cube_px",)}
         for c in clips:
@@ -144,7 +144,16 @@ def main() -> None:
             b, n, t0 = roll.bootstrap, c["n"], n_seed - 1
             fut = c["acts"][t0:t0 + -(-n // b) * b]
             fut = tt((np.concatenate([fut, np.repeat(fut[-1:], -(-n // b) * b - len(fut), 0)]) - a_mean) / a_std)
-            gen = []
+            gen, picks = [], []
+            restorer = None
+            if args.restore_steps:
+                from appearance import Restorer
+                with torch.no_grad():
+                    ref = rgb(model, model.encode_obs({f"{key}_features": tt(c["lat"][t0:t0 + 1]),
+                                                       "states": tt(sts_n[t0:t0 + 1])})[key], tt(sts_n[t0:t0 + 1]))[0]
+                # quality_metrics.colour_mask: appearance.colour_mask's absolute thresholds miss the hand and
+                # the cube in these frames (0-43 and 0 latent cells on val 11900/12900/14900)
+                restorer = Restorer(pj, c["lat"][t0], ref, c["sts"][t0], colour=colour_mask)
             with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                 for i in range(0, fut.shape[1], b):
                     head0 = roll.head
@@ -154,28 +163,38 @@ def main() -> None:
                     roll.last_chunk["states"] = gt
                     roll.frame_buffer["states"][:, roll._buf(range(head0, head0 + b))] = \
                         gt[:, roll.n_hist:roll.n_hist + b].to(roll.frame_buffer["states"].dtype)
-                    gen.append(stage2_chunk(roll, s2, head0)[key])
+                    cons = None
+                    if restorer is not None:
+                        fut_m = c["sts"][[min(p, len(c["sts"]) - 1) for p in range(head0, head0 + roll.horizon)]]
+                        cons = [restore_hold(fut_m, restorer, s2, key, s_mean, s_std, args.restore_steps)]
+                    if args.best_of > 1:
+                        st_m = c["sts"][[min(p, len(c["sts"]) - 1) for p in range(head0, head0 + b)]]
+                        new, _, sc = best_of_n(roll, lambda m=s2, k=cons: stage2_chunk(roll, m, head0, k),
+                                               lambda nw, m=s2: rgb(m, nw[key], nw["states"]), st_m, args.best_of,
+                                               head0)
+                        picks.append(int(np.argmax(sc)))
+                        gen.append(new[key])
+                    else:
+                        gen.append(stage2_chunk(roll, s2, head0, cons)[key])
             gen = torch.cat(gen, 1)[:, :n]
             mse = ((gen.float() - c["rec_enc"]) ** 2).flatten(2).mean(-1)[0].cpu().numpy()
             with torch.no_grad():
                 g_rgb = rgb(s2, gen, tt(sts_n[t0 + 1:t0 + 1 + n]))
+            if args.save_frames is not None:
+                fd = args.save_frames / label.replace(":", "_").replace(".pt", "")
+                fd.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(fd / f"{c['id']}.npz", frames=np.stack(g_rgb))
             sc = [score(g, r, c["sts"][t0 + 1 + j], pj) for j, (g, r) in enumerate(zip(g_rgb, c["rec_rgb"]))]
             row = {"mse": mse, **{k: np.array([s[k] for s in sc]) for k in ENTITIES + ("cube_px",)}}
             for k, v in row.items():
                 per[k].append(np.pad(v.astype(float), (0, args.n_steps - len(v)), constant_values=np.nan))
+            if picks:
+                print(f"  best-of-{args.best_of} picks: {np.bincount(picks, minlength=args.best_of).tolist()}", flush=True)
             print(f"  {label} {c['id']}: mse {np.nanmean(mse):.3f}  " + "  ".join(
                 f"{e} {np.nanmean(row[e]):.2f}" for e in ENTITIES) + f"  cube_px {np.nanmean(row['cube_px']):.1f}", flush=True)
             if c is clips[0] or c is clips[min(2, len(clips) - 1)]:
                 vid = np.concatenate([np.stack(c["rec_rgb"]), np.stack(g_rgb)], 2)
-                p = args.out / f"{label.replace(':', '_').replace('.pt', '')}_{c['id']}.mp4"
-                w = cv2.VideoWriter(str(p) + ".tmp.mp4", cv2.VideoWriter_fourcc(*"mp4v"), 5, (vid.shape[2], vid.shape[1]))
-                for f in vid:
-                    w.write(cv2.cvtColor(f, cv2.COLOR_RGB2BGR))
-                w.release()
-                import subprocess
-                subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(p) + ".tmp.mp4", "-c:v", "libx264",
-                                "-pix_fmt", "yuv420p", str(p)], check=False)
-                Path(str(p) + ".tmp.mp4").unlink(missing_ok=True)
+                write_video(args.out / f"{label.replace(':', '_').replace('.pt', '')}_{c['id']}.mp4", vid, fps=5)
         results[label] = {k: np.stack(v) for k, v in per.items()}
         del s2
         torch.cuda.empty_cache()
