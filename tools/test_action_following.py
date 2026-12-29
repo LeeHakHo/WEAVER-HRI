@@ -186,8 +186,8 @@ def main() -> None:
     rows = [np.concatenate(tiles[i:i + cols], axis=2) for i in range(0, len(tiles), cols)]
     grid = np.concatenate(rows, axis=1)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    import imageio
-    imageio.mimwrite(args.out, grid, fps=5)
+    from hri_common import write_video
+    write_video(args.out, grid, fps=5)
     print(f"\nwrote {args.out}  ({T} frames, {grid.shape[2]}x{grid.shape[1]})")
 
 

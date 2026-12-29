@@ -171,6 +171,31 @@ def test_rejects_wrong_action_count_and_overflow():
         small.step(torch.zeros(1, small.bootstrap, N_ACTIONS))
 
 
+def test_ring_buffer_matches_a_buffer_that_never_fills():
+    """Past ``capacity`` frames the slots are reused; history, memory and actions stay the same,
+    also when a chunk is rewound right after the wrap."""
+    runs = []
+    for capacity in (40, 1024):
+        model = StubModel()
+        roll = StreamingRollout(model, capacity=capacity)
+        roll.seed(*make_seed(20))
+        states = []
+        for i in range(30):                                   # 260 frames: wraps 6 times at 40
+            a = (100.0 * (i + 1) + torch.arange(roll.bootstrap)).view(1, -1, 1).repeat(1, 1, N_ACTIONS)
+            roll.step(a)
+            if i % 3 == 2:
+                roll.rewind()
+                roll.step(a + 0.5)
+            states.append(roll.latest_states(roll.bootstrap).clone())
+        runs.append((model, states, roll.head))
+    (m1, s1, h1), (m2, s2, h2) = runs
+    assert h1 == h2 == 260
+    assert all(torch.equal(x["history"], y["history"]) and torch.equal(x["actions"], y["actions"])
+               for x, y in zip(m1.calls, m2.calls, strict=True))
+    assert all(torch.equal(x, y) for x, y in zip(m1.memory_calls, m2.memory_calls, strict=True))
+    assert all(torch.equal(x, y) for x, y in zip(s1, s2, strict=True))
+
+
 def test_step_before_seed_is_an_error():
     roll = StreamingRollout(StubModel(), capacity=32)
     with pytest.raises(RuntimeError):
@@ -218,3 +243,17 @@ def test_a_closed_agent_can_still_be_opened():
     assert np.isfinite(out).all()
     assert np.isclose(np.linalg.norm(out[1] - out[2]), 0.02)
 
+
+
+def test_keep_shape_moves_points_rigidly():
+    from weaver.wm.constraints import KeepShape
+    mean, std = torch.randn(16), torch.rand(16) + 0.5
+    hist = torch.randn(1, 2, 16)
+    pred = torch.randn(1, 8, 16)
+    out = KeepShape(slice(6, 12), mean, std).project(pred, hist)
+    m = lambda x: (x * std + mean)[..., 6:12].reshape(*x.shape[:-1], 3, 2)      # noqa: E731
+    ref, new, cur = m(hist[:, -1:]), m(out), m(pred)
+    off = lambda p: p - p.mean(-2, keepdim=True)                                 # noqa: E731
+    assert torch.allclose(off(new), off(ref).expand_as(new), atol=1e-5)          # shape of the last history frame
+    assert torch.allclose(new.mean(-2), cur.mean(-2), atol=1e-5)                 # centroid stays free
+    assert torch.equal(out[..., :6], pred[..., :6]) and torch.equal(out[..., 12:], pred[..., 12:])

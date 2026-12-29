@@ -44,8 +44,11 @@ def colour_mask(rgb: np.ndarray, entity: str) -> np.ndarray:
 
 
 class Restorer:
-    def __init__(self, projector: Projector, ref_latent: np.ndarray, ref_rgb: np.ndarray, ref_state: np.ndarray):
-        """ref_latent (60, 256) raw, ref_rgb (192, 320, 3) uint8, ref_state (S,) metres."""
+    def __init__(self, projector: Projector, ref_latent: np.ndarray, ref_rgb: np.ndarray, ref_state: np.ndarray,
+                 colour=None):
+        """ref_latent (60, 256) raw, ref_rgb (192, 320, 3) uint8, ref_state (S,) metres.
+        colour(rgb, entity) -> bool mask; default this module's colour_mask (absolute thresholds)."""
+        colour = colour or colour_mask
         self.pj, self.ref_state = projector, ref_state
         self.ref_grid = to_grid(ref_latent).astype(np.float32)
         self.masks = {}
@@ -57,7 +60,7 @@ class Restorer:
             else:
                 cv2.fillConvexPoly(near, cv2.convexHull(uv.astype(np.int32)), 1)
                 near = cv2.dilate(near, np.ones((2 * REACH[e] + 1,) * 2, np.uint8))
-            m = (colour_mask(ref_rgb, e) & near.astype(bool)).astype(np.float32)
+            m = (colour(ref_rgb, e) & near.astype(bool)).astype(np.float32)
             m = cv2.resize(m, (LAT_W, LAT_H), interpolation=cv2.INTER_AREA) > 0.25
             self.masks[e] = cv2.dilate(m.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(np.float32)
 

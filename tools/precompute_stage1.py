@@ -40,6 +40,8 @@ def main() -> None:
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--val-steps", type=int, default=16)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--cache", action="store_true",
+                    help="load every trajectory once at the start instead of once per sample (faster, more RAM)")
     args = ap.parse_args()
 
     cfg = load_eval_config(args.checkpoint, list(args.overrides) + [f"model.val_steps={args.val_steps}"])
@@ -56,7 +58,7 @@ def main() -> None:
             root=cfg.dataset.path, split=split, horizon=H, img_keys=img_keys,
             relabel_actions=cfg.dataset.relabel_actions, normalize=cfg.dataset.normalize,
             norm_stats_path=getattr(cfg.dataset, "norm_stats_path", None),
-            cache_trajectories=False, return_language=True, return_video_frames=False,
+            cache_trajectories=args.cache, return_language=True, return_video_frames=False,
             encoder_type=enc, n_memory_frames=cfg.n_memory_frames, t_memory=cfg.t_memory,
             n_history=n_hist, eval_mode=True, annotation_dir=cfg.dataset.annotation_dir,
             use_fixed_t=True, collapse_prob=0.0,
